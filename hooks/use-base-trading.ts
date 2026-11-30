@@ -41,6 +41,8 @@ export interface UseBaseTradingReturn {
   defaultStake: number;
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
+  closedPositionsLoading: boolean;
+  closedPositionsError: string | null;
   refreshOpenPositions: (contractId?: number) => Promise<void>;
   refreshClosedPositions: () => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
@@ -95,10 +97,6 @@ export function useBaseTrading({
       const msgType = data.msg_type as string | undefined;
       if (msgType === 'buy' || msgType === 'sell') return;
       const err = data.error as Record<string, string>;
-      // A duplicate subscription is an internal stream-lifecycle event that the
-      // subscription layer recovers from on its own, so it is a developer
-      // signal rather than an app error. Matched on the code only — the message
-      // is server-localized and interpolates the symbol.
       if (err.code === 'AlreadySubscribed') {
         console.warn('[useBaseTrading] duplicate subscription reported by the API', {
           code: err.code,
@@ -108,7 +106,6 @@ export function useBaseTrading({
         return;
       }
       toast.error(localize('Error'), {
-        // API message when present; app-authored fallback otherwise.
         description: err.message ?? localize('Unexpected error occurred. Please try again.'),
       });
     });
@@ -116,11 +113,12 @@ export function useBaseTrading({
 
   const { positions: openPositions, refresh: refreshOpenPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
 
-  const { positions: closedPositions, refresh: refreshClosedPositions } = useClosedPositions(
-    ws,
-    isConnected,
-    isAuthenticated
-  );
+  const {
+    positions: closedPositions,
+    isLoading: closedPositionsLoading,
+    error: closedPositionsError,
+    refresh: refreshClosedPositions,
+  } = useClosedPositions(ws, isConnected, isAuthenticated);
 
   const {
     sellContract: sellContractRaw,
@@ -158,6 +156,8 @@ export function useBaseTrading({
     defaultStake,
     openPositions,
     closedPositions,
+    closedPositionsLoading,
+    closedPositionsError,
     refreshOpenPositions,
     refreshClosedPositions,
     sellContract,

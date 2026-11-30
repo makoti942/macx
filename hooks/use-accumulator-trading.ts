@@ -43,6 +43,9 @@ interface UseAccumulatorTradingReturn {
   clearBuyResult: () => void;
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
+  closedPositionsLoading: boolean;
+  closedPositionsError: string | null;
+  refreshClosedPositions: () => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
@@ -66,6 +69,9 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     contracts,
     openPositions,
     closedPositions,
+    closedPositionsLoading,
+    closedPositionsError,
+    refreshClosedPositions,
     refreshOpenPositions,
     sellContract,
     sellingId,
@@ -78,7 +84,6 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
   const [takeProfit, setTakeProfit] = useState<string>('');
   const buyingQuoteRef = useRef(false);
 
-  // Extract growth_rate_range from the ACCU contract in contracts_for response
   const growthRateOptions = useMemo(() => {
     const accuContract = (contracts as unknown as AccumulatorContractInfo[]).find(
       (c) => c.contract_type === 'ACCU'
@@ -86,7 +91,6 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     if (accuContract?.growth_rate_range?.length) {
       return accuContract.growth_rate_range.map((rate) => ({ value: rate }));
     }
-    // Fallback defaults when contracts haven't loaded yet
     return [0.01, 0.02, 0.03, 0.04, 0.05].map((rate) => ({ value: rate }));
   }, [contracts]);
 
@@ -94,8 +98,6 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     useBuy(tradingWs, tradingIsConnected);
 
   const proposalParams: AccumulatorProposalParams | null = useMemo(() => {
-    // Keep the quote subscription alive while buying: tearing it down forces a
-    // forget/re-subscribe that can return AlreadySubscribed and kill quotes.
     if (!activeSymbol) return null;
     const stakeNum = parseFloat(stake);
     if (!stakeNum || stakeNum <= 0) return null;
@@ -108,10 +110,7 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     };
 
     const tp = parseFloat(takeProfit);
-    if (tp && tp > 0) {
-      params.takeProfit = tp;
-    }
-
+    if (tp && tp > 0) params.takeProfit = tp;
     return params;
   }, [activeSymbol, stake, growthRate, takeProfit]);
 
@@ -121,9 +120,6 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     if (buyingQuoteRef.current || !tradingWs || !tradingIsConnected || !proposal || !proposalParams) return;
     buyingQuoteRef.current = true;
     try {
-      // Streamed proposal ids are replaced on every tick and can be stale by
-      // the time a click arrives. Request a fresh one-shot quote at execution
-      // time; fall back to the streamed quote only if the refresh fails.
       let quote: ProposalInfo = proposal;
       try {
         const fresh = await tradingWs.send<{ proposal?: { id?: string; ask_price?: number } }>({
@@ -145,8 +141,6 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
       }
 
       const result = await buyWithProposal(quote);
-      // Deriv normally streams the new contract, but a missed POC push used to
-      // leave the UI on "Buy" with no way to sell. Fetch it explicitly.
       if (result) await refreshOpenPositions(result.contractId);
     } finally {
       buyingQuoteRef.current = false;
@@ -179,6 +173,9 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     clearBuyResult,
     openPositions,
     closedPositions,
+    closedPositionsLoading,
+    closedPositionsError,
+    refreshClosedPositions,
     sellContract,
     sellingId,
     sellError,
