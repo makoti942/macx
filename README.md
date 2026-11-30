@@ -60,4 +60,4 @@ The app is available at `http://localhost:3000`.
 npm run build
 ```
 
-This produces a fully static export in the `/out` directory. Serve the contents of `/out` from any web server or static file host.
+Run the production app on a Node.js host that supports Next.js route handlers (`npm run start` after the build). The live Groq/Gemini proxy is the server API route `/api/agent-analysis`, so a static-only host cannot run provider analysis. Do not replace the proxy with browser-side API-key calls; use a server-capable Next.js deployment or an equivalent protected backend.
