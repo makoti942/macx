@@ -16,6 +16,7 @@ import {
   setActiveLoginId,
   setAccountType,
   clearAllAuthData,
+  cleanupUrl,
   parseReferralLink,
   parseLandingParams,
   resolveReferralViaProxy,
@@ -286,9 +287,31 @@ export function useAuth(): UseAuthReturn {
           const authInfo = await handleOAuthCallback(window.location.href, getAuthConfig());
           await completeAuth(authInfo);
         } catch (err) {
+          // Always consume the one-time code from the URL. A failed exchange
+          // must not be replayed on every reload (the code is single-use, so
+          // the replay would fail again and log the trader out forever).
+          try { cleanupUrl(window.location.origin); } catch { /* URL may already be clean. */ }
+
+          // If a session was already stored, keep it: a transient accounts/OTP
+          // failure during the callback is not a reason to log out.
+          const existing = getStoredAuthInfo();
+          if (existing) {
+            try {
+              await completeAuth(existing, getActiveLoginId());
+              return;
+            } catch { /* fall through to the cached snapshot below */ }
+            if (await restoreCachedSession(existing)) return;
+          }
+
           setError(err instanceof Error ? err.message : 'Authentication failed');
-          setAuthState('error');
-          clearAllAuthData();
+          // Only wipe storage when there is genuinely nothing left to restore.
+          if (!getStoredAuthInfo()) {
+            console.warn('[auth] OAuth callback failed and no session remains — signing out.', err);
+            clearAllAuthData();
+            setAuthState('unauthenticated');
+          } else {
+            setAuthState('authenticated');
+          }
         }
         return;
       }
@@ -306,8 +329,17 @@ export function useAuth(): UseAuthReturn {
           // Fresh fetch failed (e.g. transient network error) — keep the
           // session alive on the cached snapshot rather than logging out.
           if (!(await restoreCachedSession(storedAuth))) {
-            clearAllAuthData();
-            setAuthState('unauthenticated');
+            if (getStoredAuthInfo()) {
+              // Storage survived, so the failure was transient: stay logged in
+              // and let the socket resolver retry the OTP on reconnect.
+              setAccounts(getDerivAccounts() ?? []);
+              setActiveAccountId(getActiveLoginId());
+              setAuthState('authenticated');
+              setError('Restoring Deriv session…');
+            } else {
+              clearAllAuthData();
+              setAuthState('unauthenticated');
+            }
           }
         }
       }

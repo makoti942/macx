@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import {
   Activity, ArrowDownRight, ArrowUpRight, BarChart3, Bot, BrainCircuit,
   Check, ChevronDown, ChevronUp, CircleDot, Gauge, LockKeyhole, Play, Settings2,
-  ShieldAlert, Signal, Sparkles, Square, Waves, X,
+  ShieldAlert, Signal, Sparkles, Square, Trophy, Waves, X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
@@ -53,6 +53,19 @@ const SETTLEMENT_ERROR = /not sellable|expired|already sold|sold|not found|no lo
 type SavedModel = { provider: string; model: string; key: string };
 type AgentModelMap = Record<string, string>;
 type CatalogModel = { id: string; name: string; free?: boolean; recommended?: boolean };
+type TradeRecord = {
+  id: number;
+  contractId: number;
+  symbol: string;
+  stake: number;
+  growthRate: number;
+  openedAt: number;
+  closedAt: number | null;
+  profit: number;
+  profitPct: number;
+  status: 'OPEN' | 'WON' | 'LOST' | 'CLOSED';
+  exit: string;
+};
 
 function ema(values: number[], period: number) {
   if (values.length === 0) return [];
@@ -113,6 +126,7 @@ export function AgentWorkstation({
   const [dataBus, setDataBus] = useState<{ id: number; agent: string; status: string; message: string }[]>([]);
   const [aiCooldown, setAiCooldown] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState('master');
+  const [resultsOpen, setResultsOpen] = useState(false);
 
   // ── Agent-controlled auto mode ─────────────────────────────────────────────
   // RUN starts the swarm. The swarm waits for a stable, shared decision, then
@@ -126,6 +140,10 @@ export function AgentWorkstation({
   const [autoStopReason, setAutoStopReason] = useState('');
   const [autoLog, setAutoLog] = useState<string[]>([]);
   const [autoPhase, setAutoPhase] = useState<'IDLE' | 'WAITING_FOR_ENTRY' | 'IN_POSITION' | 'WAITING_FOR_EXIT'>('IDLE');
+  // Every contract bought by RUN, with its outcome — the results window.
+  const [tradeRecords, setTradeRecords] = useState<TradeRecord[]>([]);
+  // Last successful structured model verdict per agent, for the health badge.
+  const [modelHealth, setModelHealth] = useState<Record<string, { at: number; action: string; latencyMs: number }>>({});
   const lastRateChangeRef = useRef(0);
   const pendingRef = useRef(false);
   const pendingSinceRef = useRef(0);
@@ -134,6 +152,56 @@ export function AgentWorkstation({
   const volHistoryRef = useRef<number[]>([]);
   const activeSymbolRef = useRef(symbol);
   activeSymbolRef.current = symbol;
+  // Last-seen snapshot of the running contract, so the results window still
+  // knows the final P/L after the broker removes it from the open list.
+  const lastOpenRef = useRef<OpenPosition | null>(null);
+
+  // ── Results window: record every contract RUN buys ─────────────────────────
+  useEffect(() => {
+    if (activePosition) {
+      lastOpenRef.current = activePosition;
+      const contractId = activePosition.contract_id;
+      const profit = Number(activePosition.profit);
+      const profitPct = Number(activePosition.profit_percentage);
+      setTradeRecords(prev => {
+        const existing = prev.find(record => record.contractId === contractId);
+        if (!existing) {
+          return [{
+            id: contractId, contractId,
+            symbol: activePosition.underlying_symbol || symbol?.underlying_symbol || '—',
+            stake: Number(activePosition.buy_price) || autoStake,
+            growthRate,
+            openedAt: activePosition.date_start ? activePosition.date_start * 1000 : Date.now(),
+            closedAt: null,
+            profit: Number.isFinite(profit) ? profit : 0,
+            profitPct: Number.isFinite(profitPct) ? profitPct : 0,
+            status: 'OPEN' as const, exit: 'RUNNING',
+          }, ...prev].slice(0, 40);
+        }
+        return prev.map(record => record.contractId === contractId && record.status === 'OPEN'
+          ? { ...record, profit: Number.isFinite(profit) ? profit : record.profit, profitPct: Number.isFinite(profitPct) ? profitPct : record.profitPct }
+          : record);
+      });
+      return;
+    }
+
+    const last = lastOpenRef.current;
+    if (!last) return;
+    lastOpenRef.current = null;
+    const contractId = last.contract_id;
+    const profit = Number(last.profit);
+    const profitPct = Number(last.profit_percentage);
+    setTradeRecords(prev => prev.map(record => record.contractId === contractId && record.status === 'OPEN'
+      ? {
+        ...record,
+        closedAt: Date.now(),
+        profit: Number.isFinite(profit) ? profit : record.profit,
+        profitPct: Number.isFinite(profitPct) ? profitPct : record.profitPct,
+        status: profit > 0 ? 'WON' : profit < 0 ? 'LOST' : 'CLOSED',
+        exit: profit > 0 ? `WON +${profit.toFixed(2)}` : profit < 0 ? `LOST ${profit.toFixed(2)}` : 'CLOSED',
+      }
+      : record));
+  }, [activePosition, symbol?.underlying_symbol, autoStake, growthRate]);
 
   useEffect(() => {
     try {
@@ -310,6 +378,14 @@ export function AgentWorkstation({
 
   const handleSwarmReport = useCallback((agentId: SwarmAgentId, text: string) => {
     setAnalysisResults(prev => ({ ...prev, [agentId]: text }));
+    // Health badge: this agent's model returned a valid structured verdict.
+    // Reports are JSON like {"action":"BUY",...}; fall back to a leading word.
+    const jsonAction = /"action"\s*:\s*"(BUY|CLOSE|HOLD|WAIT)"/i.exec(text)?.[1]
+      ?? /^\s*(BUY|CLOSE|HOLD|WAIT)\b/i.exec(text)?.[1];
+    const action = jsonAction?.toUpperCase();
+    if (action) {
+      setModelHealth(prev => ({ ...prev, [agentId]: { at: Date.now(), action, latencyMs: 0 } }));
+    }
     setAnalysisErrors(prev => {
       const next = { ...prev };
       delete next[agentId];
@@ -357,6 +433,8 @@ export function AgentWorkstation({
   const stabilityPct = Math.round((swarm.stableForMs / SIGNAL_STABLE_MS) * 100);
   const modelFindingCount = swarm.findings.filter(finding => finding.source === 'model').length;
   const assignedModelCount = agentSpecs.filter(agent => Boolean(assignments[agent.id])).length;
+  // Models that returned a valid verdict within the last minute — the AI badge.
+  const modelLiveCount = Object.values(modelHealth).filter(entry => Date.now() - entry.at < 60_000).length;
   const swarmStatus = swarm.aiBusy
     ? `AI CALLING ${assignedModelCount}`
     : modelFindingCount
@@ -757,6 +835,14 @@ export function AgentWorkstation({
               <Button size="sm" disabled={runDisabled} onClick={startAuto} title={!authenticated ? 'Log in with Deriv to enable auto trading' : !connected ? 'Waiting for Deriv connection' : undefined} className="h-7 border border-emerald-300/30 bg-emerald-500/15 px-2 font-mono text-[9px] font-bold text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40"><Play className="mr-1 h-3 w-3"/>RUN AUTO</Button>
             )}
             <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)} className="h-7 border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-200 hover:bg-slate-800"><Settings2 className="mr-1 h-3.5 w-3.5"/>Models <span className="ml-1 rounded bg-slate-800 px-1 text-[8px]">{models.length}</span></Button>
+            <Button variant="outline" size="sm" onClick={() => setResultsOpen(value => !value)} title="Every contract RUN bought, with its outcome" className="h-7 border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-200 hover:bg-slate-800"><Trophy className="mr-1 h-3.5 w-3.5 text-amber-300"/>Results <span className="ml-1 rounded bg-slate-800 px-1 text-[8px]">{tradeRecords.length}</span></Button>
+            <span
+              title={modelLiveCount ? `Models answering: ${Object.entries(modelHealth).map(([id, h]) => `${id}=${h.action}`).join(', ')}` : 'No model verdicts yet — assign a model in Models, or the agents run on local rules only.'}
+              className={`hidden items-center gap-1 rounded-full border px-2 py-1 font-mono text-[8px] sm:flex ${modelLiveCount ? 'border-emerald-400/25 bg-emerald-400/5 text-emerald-300' : 'border-slate-700 bg-slate-900 text-slate-500'}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${modelLiveCount ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}/>
+              AI {modelLiveCount}/{assignedModelCount}
+            </span>
           </div>
         </header>
 
@@ -858,6 +944,48 @@ export function AgentWorkstation({
           </>
         )}
       </div>
+
+      {resultsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) setResultsOpen(false); }}>
+        <section role="dialog" aria-modal="true" aria-labelledby="trade-results-title" className="max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-amber-300/20 bg-[#0a111a] p-4 shadow-[0_0_70px_rgba(245,158,11,.08)]">
+          <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Trophy className="h-4 w-4 text-amber-300"/><h2 id="trade-results-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">TRADE RESULTS</h2></div><p className="mt-1 font-mono text-[9px] text-slate-500">Every contract this RUN bought, updated live until it settles.</p></div><Button size="icon" variant="ghost" onClick={() => setResultsOpen(false)} aria-label="Close results" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
+
+          <div className="mt-3 grid grid-cols-4 gap-1.5">
+            {[
+              { label: 'TRADES', value: String(tradeRecords.length), tone: 'text-slate-100' },
+              { label: 'WON', value: String(tradeRecords.filter(r => r.status === 'WON').length), tone: 'text-emerald-300' },
+              { label: 'LOST', value: String(tradeRecords.filter(r => r.status === 'LOST').length), tone: 'text-rose-300' },
+              { label: 'NET P/L', value: `${tradeRecords.reduce((sum, r) => sum + (r.status === 'OPEN' ? 0 : r.profit), 0) >= 0 ? '+' : ''}${tradeRecords.reduce((sum, r) => sum + (r.status === 'OPEN' ? 0 : r.profit), 0).toFixed(2)}`, tone: 'text-amber-200' },
+            ].map(tile => <div key={tile.label} className="rounded-lg border border-slate-800 bg-[#080e15] px-2 py-1.5"><div className="font-mono text-[7px] uppercase tracking-widest text-slate-500">{tile.label}</div><div className={`font-mono text-sm font-bold ${tile.tone}`}>{tile.value}</div></div>)}
+          </div>
+
+          {tradeRecords.length === 0 ? (
+            <p className="mt-4 rounded-lg border border-slate-800 bg-[#080e15] p-3 text-center font-mono text-[10px] text-slate-500">No contracts yet. Click RUN AUTO — each buy appears here with its live P/L and final outcome.</p>
+          ) : (
+            <div className="mt-3 overflow-hidden rounded-lg border border-slate-800">
+              <table className="w-full border-collapse font-mono text-[9px]">
+                <thead className="sticky top-0 bg-[#0d1823] text-slate-500"><tr><th className="px-2 py-1.5 text-left font-normal">CONTRACT</th><th className="px-2 py-1.5 text-left font-normal">MARKET</th><th className="px-2 py-1.5 text-right font-normal">STAKE</th><th className="px-2 py-1.5 text-right font-normal">RATE</th><th className="px-2 py-1.5 text-right font-normal">P/L</th><th className="px-2 py-1.5 text-right font-normal">RESULT</th></tr></thead>
+                <tbody>
+                  {tradeRecords.map(record => (
+                    <tr key={record.id} className="border-t border-slate-800/70 odd:bg-[#080e15] even:bg-[#0a111a]">
+                      <td className="px-2 py-1.5 text-slate-300">#{record.contractId}</td>
+                      <td className="max-w-[92px] truncate px-2 py-1.5 text-slate-400" title={record.symbol}>{record.symbol}</td>
+                      <td className="px-2 py-1.5 text-right text-slate-300">${record.stake.toFixed(2)}</td>
+                      <td className="px-2 py-1.5 text-right text-cyan-200">{(record.growthRate * 100).toFixed(0)}%</td>
+                      <td className={`px-2 py-1.5 text-right ${record.status === 'OPEN' ? (record.profit > 0 ? 'text-emerald-300' : record.profit < 0 ? 'text-rose-300' : 'text-slate-400') : record.profit > 0 ? 'text-emerald-300' : record.profit < 0 ? 'text-rose-300' : 'text-slate-400'}`}>
+                        {record.status === 'OPEN' ? `${record.profit >= 0 ? '+' : ''}${record.profit.toFixed(2)} (${record.profitPct.toFixed(1)}%)` : `${record.profit >= 0 ? '+' : ''}${record.profit.toFixed(2)}`}
+                      </td>
+                      <td className={`px-2 py-1.5 text-right font-bold ${record.status === 'WON' ? 'text-emerald-300' : record.status === 'LOST' ? 'text-rose-300' : record.status === 'OPEN' ? 'text-amber-200' : 'text-slate-400'}`}>
+                        {record.status === 'OPEN' ? <span className="animate-pulse">RUNNING</span> : record.status}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <p className="mt-3 font-mono text-[8px] text-slate-600">Outcome is settled by Deriv. The swarm decides entry and exit; this window only records what happened.</p>
+        </section>
+      </div>}
 
       {settingsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false); }}>
         <section role="dialog" aria-modal="true" aria-labelledby="model-settings-title" className="max-h-[94dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-300/20 bg-[#0a111a] p-4 shadow-[0_0_70px_rgba(34,211,238,.08)]">
