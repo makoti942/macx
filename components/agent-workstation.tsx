@@ -18,6 +18,12 @@ import type { SwarmAgentId, SwarmSnapshot } from '../lib/agent-swarm';
 import { getSymbolDisplayName } from '../lib/active-symbols-display-names';
 
 const providers = ['Groq', 'OpenRouter', 'Google Gemini'];
+// Keys/settings live in localStorage so they survive tab and browser restarts.
+// Older sessionStorage values are migrated on first load.
+const MODELS_KEY = 'macx-agent-models-v1';
+const ASSIGNMENTS_KEY = 'macx-agent-assignments-v1';
+/** Verified current Groq chat model: ~1000 tok/s, JSON mode, low reasoning effort. */
+const RECOMMENDED_MODEL = { provider: 'Groq', model: 'openai/gpt-oss-20b' };
 const agentSpecs = [
   { id: 'volatility', title: 'Volatility & rate desk', short: 'VOLATILITY', role: 'Regime / rate selector', icon: BarChart3, task: 'Rank the live Deriv growth-rate options from realized volatility versus the session baseline, Bollinger width and spike ratio. Prefer a lower rate when the regime is turbulent; return HOLD/WAIT with one allowed rate.', color: 'text-teal-300' },
   { id: 'spike', title: 'Spike observer', short: 'SPIKE', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest move with its recent mean. Return WAIT/CLOSE on a genuine outlier, HOLD otherwise, and never claim to predict a spike.', color: 'text-orange-300' },
@@ -39,7 +45,7 @@ const EMPTY_PRICES: number[] = [];
 
 type SavedModel = { provider: string; model: string; key: string };
 type AgentModelMap = Record<string, string>;
-type CatalogModel = { id: string; name: string; free?: boolean };
+type CatalogModel = { id: string; name: string; free?: boolean; recommended?: boolean };
 
 function ema(values: number[], period: number) {
   if (values.length === 0) return [];
@@ -121,10 +127,25 @@ export function AgentWorkstation({
 
   useEffect(() => {
     try {
-      const saved = sessionStorage.getItem('macx-agent-models-v1');
-      if (saved) setModels(JSON.parse(saved));
-      const assigned = sessionStorage.getItem('macx-agent-assignments-v1');
-      if (assigned) setAssignments(JSON.parse(assigned));
+      // Migrate the previous tab-only storage into persistent browser storage.
+      const readStored = (key: string) => localStorage.getItem(key) ?? sessionStorage.getItem(key);
+      const saved = readStored(MODELS_KEY);
+      const assigned = readStored(ASSIGNMENTS_KEY);
+      const loadedModels: SavedModel[] = saved ? JSON.parse(saved) : [];
+      if (loadedModels.length) {
+        setModels(loadedModels);
+        localStorage.setItem(MODELS_KEY, JSON.stringify(loadedModels));
+        // Prefill the key field so the model is ready after reopening the app.
+        const firstSupported = loadedModels.find(model => providers.includes(model.provider));
+        if (firstSupported) {
+          setProvider(firstSupported.provider);
+          setApiKey(firstSupported.key);
+        }
+      }
+      if (assigned) {
+        setAssignments(JSON.parse(assigned));
+        localStorage.setItem(ASSIGNMENTS_KEY, assigned);
+      }
     } catch { /* Private browsing or storage restrictions: keep settings in memory. */ }
   }, []);
 
@@ -175,7 +196,12 @@ export function AgentWorkstation({
   const highGap = spot !== null && Number.isFinite(high) ? high - spot : null;
   const lowGap = spot !== null && Number.isFinite(low) ? spot - low : null;
   const minGap = highGap !== null && lowGap !== null ? Math.min(highGap, lowGap) : null;
-  const barrierNear = minGap !== null && minGap <= 10 * 10 ** (-pipSize);
+  const quotedBarrierDistance = Number(proposal?.barrierSpotDistance);
+  // "Near" must be relative to the quoted barrier width. A fixed pip count
+  // marked every contract as near-barrier on low-priced accumulator markets.
+  const barrierNear = minGap !== null && Number.isFinite(quotedBarrierDistance) && quotedBarrierDistance > 0
+    ? minGap <= quotedBarrierDistance * 0.25
+    : minGap !== null && minGap <= 10 * 10 ** (-pipSize);
   const spikeFlag = analytics.spikeRatio !== null && analytics.spikeRatio >= 3;
   const trend = analytics.macd === null || analytics.macdSignal === null ? 'Warming up' : analytics.macd > analytics.macdSignal ? 'MACD above signal' : 'MACD below signal';
   const indicatorReady = analytics.macd !== null && analytics.macdSignal !== null && analytics.rsi14 !== null && analytics.stochasticK !== null && analytics.stochasticD !== null && analytics.roc14 !== null && analytics.atrProxy14 !== null && analytics.bollingerPctB !== null;
@@ -319,7 +345,15 @@ export function AgentWorkstation({
   const signalReason = swarm.candidate.reason;
   const signalTone = displayedSignal === 'BUY' ? 'text-emerald-300' : displayedSignal === 'CLOSE' ? 'text-rose-300' : displayedSignal === 'HOLD' ? 'text-cyan-200' : 'text-amber-200';
   const stabilityPct = Math.round((swarm.stableForMs / SIGNAL_STABLE_MS) * 100);
-  const swarmStatus = swarm.aiBusy ? 'AI SHARING' : swarm.lastAiAt ? `AI ${new Date(swarm.lastAiAt).toLocaleTimeString()}` : 'LOCAL AGENTS';
+  const modelFindingCount = swarm.findings.filter(finding => finding.source === 'model').length;
+  const assignedModelCount = agentSpecs.filter(agent => Boolean(assignments[agent.id])).length;
+  const swarmStatus = swarm.aiBusy
+    ? `AI CALLING ${assignedModelCount}`
+    : modelFindingCount
+      ? `AI ${modelFindingCount}/${assignedModelCount} VOTING`
+      : swarm.lastAiAt
+        ? 'AI STALE'
+        : 'LOCAL AGENTS';
   const voteSummary = Object.entries(swarm.candidate.votes).map(([agent, vote]) => `${agent}:${vote}`).join(' · ');
 
   const readings = {
@@ -371,9 +405,9 @@ export function AgentWorkstation({
   // Growth rate follows the stable swarm choice. It can update during a run,
   // including while a contract is open (the new rate applies to the next quote).
   useEffect(() => {
-    if (!autoRunning || pendingRef.current) return;
-    // Candidate analysis keeps updating even while the confirmed action is
-    // locked, so a better volatility/rate choice can be applied immediately.
+    if (!autoRunning) return;
+    // Candidate analysis keeps updating even while an order is pending or the
+    // confirmed action is locked, so a better volatility choice applies at once.
     const rate = swarm.candidate.growthRate;
     if (rate === null || !growthRateOptionsNum.includes(rate) || rate === growthRate) return;
     const now = Date.now();
@@ -505,7 +539,7 @@ export function AgentWorkstation({
     pendingSinceRef.current = 0;
     lastRateChangeRef.current = 0;
     setAutoRunning(true);
-    pushAutoLog(`Agent swarm started · $${autoStake} stake · max ${autoMaxTrades} trades.`);
+    pushAutoLog(`Swarm started · $${autoStake} · max ${autoMaxTrades} trades · vol ${fmt(analytics.vol, 4)}% (${volatilityRatio.toFixed(2)}× baseline) · live rates ${growthRateOptionsNum.map(rate => `${(rate * 100).toFixed(0)}%`).join('/') || 'none'}.`);
   };
   const stopAuto = () => {
     setAutoRunning(false);
@@ -516,12 +550,51 @@ export function AgentWorkstation({
 
   const saveModels = (next: SavedModel[]) => {
     setModels(next);
-    try { sessionStorage.setItem('macx-agent-models-v1', JSON.stringify(next)); } catch { /* Memory-only fallback. */ }
+    try { localStorage.setItem(MODELS_KEY, JSON.stringify(next)); }
+    catch { toast.error('Browser storage is unavailable — the key will last only until this tab closes.'); }
   };
-  const assign = (agentId: string, modelKey: string) => {
-    const next = { ...assignments, [agentId]: modelKey };
+  const saveAssignments = (next: AgentModelMap) => {
     setAssignments(next);
-    try { sessionStorage.setItem('macx-agent-assignments-v1', JSON.stringify(next)); } catch { /* Memory-only fallback. */ }
+    try { localStorage.setItem(ASSIGNMENTS_KEY, JSON.stringify(next)); }
+    catch { toast.error('Browser storage is unavailable — assignments will last only until this tab closes.'); }
+  };
+  const assign = (agentId: string, modelKey: string) => saveAssignments({ ...assignments, [agentId]: modelKey });
+  const clearStoredModels = () => {
+    saveModels([]);
+    saveAssignments({});
+    setApiKey('');
+    try {
+      localStorage.removeItem(MODELS_KEY);
+      localStorage.removeItem(ASSIGNMENTS_KEY);
+      sessionStorage.removeItem(MODELS_KEY);
+      sessionStorage.removeItem(ASSIGNMENTS_KEY);
+    } catch { /* Memory-only fallback already applied. */ }
+    toast.success('Saved keys and model assignments removed from this browser.');
+  };
+  /** One-click setup with a current, verified fast Groq model assigned to every agent. */
+  const useRecommendedModel = () => {
+    const key = apiKey.trim() || models.find(model => model.provider === RECOMMENDED_MODEL.provider)?.key || '';
+    if (!key) {
+      setProvider(RECOMMENDED_MODEL.provider);
+      setSelectedCatalogId('__custom');
+      setCustomModelId(RECOMMENDED_MODEL.model);
+      toast.message('Paste your Groq API key in the key field, then click USE RECOMMENDED again.');
+      return;
+    }
+    const keyForModel = `${RECOMMENDED_MODEL.provider} / ${RECOMMENDED_MODEL.model}`;
+    saveModels([
+      ...models.filter(model => `${model.provider} / ${model.model}` !== keyForModel),
+      { provider: RECOMMENDED_MODEL.provider, model: RECOMMENDED_MODEL.model, key },
+    ]);
+    saveAssignments(Object.fromEntries(agentSpecs.map(agent => [agent.id, keyForModel])));
+    setProvider(RECOMMENDED_MODEL.provider);
+    setApiKey(key);
+    setSelectedCatalogId(RECOMMENDED_MODEL.model);
+    setCustomModelId('');
+    setCatalog([]);
+    setCatalogError('');
+    pushEvent('Quick setup', `${keyForModel} saved and assigned to all agents.`);
+    toast.success('Recommended model saved and assigned to all agents.');
   };
   const loadCatalog = async () => {
     if (!apiKey.trim() || catalogBusy) return;
@@ -531,10 +604,13 @@ export function AgentWorkstation({
         method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
         body: JSON.stringify({ provider, apiKey: apiKey.trim() }),
       });
-      const payload = await response.json().catch(() => ({})) as { models?: CatalogModel[]; error?: string };
+      const payload = await response.json().catch(() => ({})) as { models?: CatalogModel[]; recommendedId?: string; error?: string };
       if (!response.ok || !payload.models) throw new Error(payload.error || `Model catalog request failed (${response.status}).`);
       setCatalog(payload.models);
-      if (payload.models[0]) setSelectedCatalogId(payload.models[0].id);
+      const preferred = payload.models.find(model => model.recommended)?.id
+        || (payload.recommendedId && payload.models.find(model => model.id === payload.recommendedId)?.id)
+        || payload.models[0]?.id;
+      if (preferred) setSelectedCatalogId(preferred);
       if (!payload.models.length) setCatalogError('No matching chat models were returned. Try a custom model ID.');
       else pushEvent('Model catalog', `${payload.models.length} ${provider} model choices loaded.`);
     } catch (err) {
@@ -545,8 +621,12 @@ export function AgentWorkstation({
   const addModel = () => {
     if (!modelToSave || !apiKey.trim()) return;
     saveModels([...models, { provider, model: modelToSave, key: apiKey.trim() }]);
-    pushEvent('Settings', `${provider} / ${modelToSave} saved in this tab.`);
-    setSelectedAgentId('master'); setSelectedCatalogId(''); setCustomModelId(''); setApiKey('');
+    pushEvent('Settings', `${provider} / ${modelToSave} saved on this browser.`);
+    // A newly added model is immediately usable by the selected agent unless
+    // that agent already has an explicit assignment.
+    if (!assignments[selectedAgentId]) assign(selectedAgentId, `${provider} / ${modelToSave}`);
+    setSelectedAgentId('master'); setSelectedCatalogId(''); setCustomModelId('');
+    toast.success(`${provider} / ${modelToSave} saved and assigned to ${selectedAgent.title}.`);
   };
   const runAgentAnalysis = async () => {
     if (!selectedModel || !providers.includes(selectedModel.provider) || anyAnalysisBusy || aiCooldown) return;
@@ -686,6 +766,7 @@ export function AgentWorkstation({
                 <span className="text-slate-500">STAKE <span className="text-slate-100">${autoRunning ? autoStake : stake}</span></span>
                 <span className="text-slate-500">TRADES <span className="text-slate-100">{autoTrades}/{autoMaxTrades}</span></span>
                 <span className="text-slate-500">{swarmStatus} <span className="text-slate-100">{swarm.candidate.agentCount}A</span></span>
+                <span className="min-w-0 truncate text-slate-500" title={swarm.candidate.gate}>GATE <span className="text-cyan-200">{swarm.candidate.gate}</span></span>
                 <span className="text-slate-500">GAP <span className={barrierWarning ? 'text-rose-300' : 'text-slate-100'}>{fmt(minGap, 5)}</span></span>
                 <span className="text-slate-500">SPOT <span className="text-slate-100">{fmt(spot, 5)}</span></span>
                 {activePosition ? <span className="text-rose-200">OPEN #{activePosition.contract_id} · {activePosition.is_valid_to_sell ? 'SELLABLE' : 'WAITING'}</span> : null}
@@ -715,19 +796,29 @@ export function AgentWorkstation({
 
       {settingsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false); }}>
         <section role="dialog" aria-modal="true" aria-labelledby="model-settings-title" className="max-h-[94dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-300/20 bg-[#0a111a] p-4 shadow-[0_0_70px_rgba(34,211,238,.08)]">
-          <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-cyan-300"/><h2 id="model-settings-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">MODEL CATALOG / ROUTING</h2></div><p className="mt-1 font-mono text-[9px] text-slate-500">Load current choices, save a model, then assign it to a robot.</p></div><Button size="icon" variant="ghost" onClick={() => setSettingsOpen(false)} aria-label="Close settings" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
+          <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-cyan-300"/><h2 id="model-settings-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">MODEL CATALOG / ROUTING</h2></div><p className="mt-1 font-mono text-[9px] text-slate-500">Models supply knowledge and votes; the client still places every order.</p></div><Button size="icon" variant="ghost" onClick={() => setSettingsOpen(false)} aria-label="Close settings" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
           <div className="mt-3 grid gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/[.04] p-2.5 sm:grid-cols-2">
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Auto stake · USD</span><Input type="number" min="0.35" step="0.01" value={autoStake} onChange={e => setAutoStake(Math.max(0.35, Number(e.target.value) || 0.35))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Max trades per run</span><Input type="number" min="1" max="100" step="1" value={autoMaxTrades} onChange={e => setAutoMaxTrades(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
             <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Every agent receives the selected volatility's last 50 live ticks plus the updating snapshot. Ticks and entry agents use a fast scalp trigger; the Master and risk agents still veto unsafe entries. A signal must agree for 5 seconds before the client buys or sells. The volatility agent ranks the live quote options and updates the growth rate as the regime changes. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
           </div>
-          <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
+          <div className="mt-3 rounded-lg border border-cyan-400/20 bg-cyan-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-cyan-100/80">
+            <p className="mb-1 font-bold tracking-wide text-cyan-200">HOW MODELS ARE USED</p>
+            <p>1 · KNOWLEDGE — each assigned model receives the selected volatility, its last 50 live ticks, indicators, barriers and other agents&apos; findings on the shared blackboard.</p>
+            <p>2 · DECISION — it returns a structured BUY/CLOSE/HOLD/WAIT verdict. That verdict is a weighted vote in the consensus; risk verdicts can veto a buy or force an exit review. The Master synthesizes everything.</p>
+            <p>3 · EXECUTION — the model never places orders. The client buys or sells only after the same signal stays stable for 5 seconds. Manual RUN AI is a one-off report for one agent.</p>
+            <p>4 · NO MODEL? The local specialists keep the swarm running.</p>
+          </div>
+          <div className="mt-3 rounded-lg border border-emerald-400/25 bg-emerald-400/[.05] p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2"><div className="min-w-0"><p className="font-mono text-[9px] font-bold text-emerald-200">RECOMMENDED · GROQ / {RECOMMENDED_MODEL.model}</p><p className="font-mono text-[8px] leading-relaxed text-emerald-100/70">Fast current chat model with JSON mode. One click saves the key and assigns it to Volatility, Spike, Momentum, Ticks, Barrier, Entry and Master.</p></div><Button onClick={useRecommendedModel} className="h-7 shrink-0 border border-emerald-300/30 bg-emerald-500/15 px-2 font-mono text-[9px] text-emerald-100 hover:bg-emerald-500/25">USE RECOMMENDED</Button></div>
+          </div>
+          <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys are saved in this browser&apos;s localStorage so they survive tab and browser restarts on this device. They are sent only to this app&apos;s server proxy when loading a catalog or running analysis — never directly to a provider from the browser. Anyone with access to this browser profile can read them, so use a restricted key and remove keys on shared devices. OpenRouter free models have low daily limits and are not recommended for 20-second auto rounds; availability and pricing change. Provider inference may use quota or incur charges.</div>
           <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>
-          <div className="mt-2 flex flex-wrap items-center gap-2"><Button disabled={!apiKey.trim() || catalogBusy} onClick={loadCatalog} variant="outline" className="h-7 border-slate-700 px-2 font-mono text-[9px] text-slate-200">{catalogBusy ? 'LOADING…' : 'LOAD MODEL CATALOG'}</Button><span className="font-mono text-[8px] text-slate-500">Groq: open-weight · OpenRouter: free text models · Gemini: available text models</span></div>
+          <div className="mt-2 flex flex-wrap items-center gap-2"><Button disabled={!apiKey.trim() || catalogBusy} onClick={loadCatalog} variant="outline" className="h-7 border-slate-700 px-2 font-mono text-[9px] text-slate-200">{catalogBusy ? 'LOADING…' : 'LOAD MODEL CATALOG'}</Button><span className="font-mono text-[8px] text-slate-500">Groq: try {RECOMMENDED_MODEL.model} · OpenRouter/Gemini: choose a small, fast chat model</span></div>
           {catalogError ? <p className="mt-2 font-mono text-[9px] text-rose-300">{catalogError}</p> : null}
-          <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Model list · {catalog.length}</span><select value={selectedCatalogId} onChange={e => setSelectedCatalogId(e.target.value)} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[9px] text-slate-200"><option value="">Choose model…</option>{catalog.map(model => <option key={model.id} value={model.id}>{model.name} · {model.id}{model.free ? ' · FREE*' : ''}</option>)}<option value="__custom">Enter a custom model ID…</option></select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Custom ID</span><Input disabled={selectedCatalogId !== '__custom'} value={customModelId} onChange={e => setCustomModelId(e.target.value)} placeholder="Optional custom model slug" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[9px] text-slate-100 disabled:opacity-40"/></label><div className="flex items-end"><Button disabled={!modelToSave || !apiKey.trim()} onClick={addModel} className="h-8 bg-cyan-500/20 px-2 text-[9px] text-cyan-100 hover:bg-cyan-500/30"><Check className="mr-1 h-3.5 w-3.5"/>ADD</Button></div></div>
-          {models.length ? <div className="mt-3 max-h-24 overflow-y-auto border-t border-slate-800 pt-2"><div className="mb-1 font-mono text-[8px] uppercase tracking-widest text-slate-500">Saved this tab</div>{models.map((m, i) => <div key={`${m.provider}-${m.model}-${i}`} className="flex items-center justify-between gap-2 border-b border-slate-900 py-1"><span className="truncate font-mono text-[9px] text-slate-300">{m.provider} · {m.model}</span><Button variant="ghost" size="sm" onClick={() => saveModels(models.filter((_, j) => j !== i))} className="h-5 px-1 text-[8px] text-rose-300">Remove</Button></div>)}</div> : null}
-          <div className="mt-3 flex justify-end"><Button variant="outline" onClick={() => setSettingsOpen(false)} className="h-7 border-slate-700 px-3 text-[9px] text-slate-300">DONE</Button></div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Model list · {catalog.length}</span><select value={selectedCatalogId} onChange={e => setSelectedCatalogId(e.target.value)} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[9px] text-slate-200"><option value="">Choose model…</option>{catalog.map(model => <option key={model.id} value={model.id}>{model.recommended ? '★ RECOMMENDED · ' : ''}{model.name} · {model.id}{model.free ? ' · FREE*' : ''}</option>)}<option value="__custom">Enter a custom model ID…</option></select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Custom ID</span><Input disabled={selectedCatalogId !== '__custom'} value={customModelId} onChange={e => setCustomModelId(e.target.value)} placeholder="Optional custom model slug" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[9px] text-slate-100 disabled:opacity-40"/></label><div className="flex items-end"><Button disabled={!modelToSave || !apiKey.trim()} onClick={addModel} className="h-8 bg-cyan-500/20 px-2 text-[9px] text-cyan-100 hover:bg-cyan-500/30"><Check className="mr-1 h-3.5 w-3.5"/>ADD</Button></div></div>
+          {models.length ? <div className="mt-3 max-h-24 overflow-y-auto border-t border-slate-800 pt-2"><div className="mb-1 font-mono text-[8px] uppercase tracking-widest text-slate-500">Saved on this browser</div>{models.map((m, i) => <div key={`${m.provider}-${m.model}-${i}`} className="flex items-center justify-between gap-2 border-b border-slate-900 py-1"><span className="truncate font-mono text-[9px] text-slate-300">{m.provider} · {m.model}</span><Button variant="ghost" size="sm" onClick={() => saveModels(models.filter((_, j) => j !== i))} className="h-5 px-1 text-[8px] text-rose-300">Remove</Button></div>)}</div> : null}
+          <div className="mt-3 flex items-center justify-between gap-2"><Button variant="ghost" onClick={clearStoredModels} disabled={!models.length && !Object.keys(assignments).length} className="h-7 px-2 font-mono text-[9px] text-rose-300 disabled:opacity-40">CLEAR SAVED KEYS</Button><Button variant="outline" onClick={() => setSettingsOpen(false)} className="h-7 border-slate-700 px-3 text-[9px] text-slate-300">DONE</Button></div>
         </section>
       </div>}
     </div>

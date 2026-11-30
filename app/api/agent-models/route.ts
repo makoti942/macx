@@ -5,6 +5,8 @@ export const dynamic = 'force-dynamic';
 
 const MAX_BODY_BYTES = 4_000;
 const MAX_MODELS = 500;
+/** Verified Groq chat model: fast, JSON-mode capable, available on developer plans. */
+const RECOMMENDED_GROQ_MODEL = 'openai/gpt-oss-20b';
 
 function errorJson(message: string, status: number) {
   return NextResponse.json({ error: message }, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -64,7 +66,7 @@ export async function POST(request: Request) {
       return errorJson(detail || `Provider catalog request failed (${response.status}).`, response.status === 429 ? 429 : 502);
     }
 
-    let models: { id: string; name: string; free?: boolean }[] = [];
+    let models: { id: string; name: string; free?: boolean; recommended?: boolean }[] = [];
     if (provider === 'Groq') {
       const items = Array.isArray(payload?.data) ? payload.data as Array<Record<string, unknown>> : [];
       models = items.filter(item => {
@@ -90,8 +92,19 @@ export async function POST(request: Request) {
         }).filter(item => item.id);
     }
 
-    models = models.slice(0, MAX_MODELS).sort((a, b) => a.name.localeCompare(b.name));
-    return NextResponse.json({ models }, { headers: { 'Cache-Control': 'no-store' } });
+    const recommended = provider === 'Groq' && models.some(model => model.id === RECOMMENDED_GROQ_MODEL)
+      ? RECOMMENDED_GROQ_MODEL
+      : '';
+    models = models.slice(0, MAX_MODELS).sort((a, b) => {
+      if (a.id === recommended) return -1;
+      if (b.id === recommended) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    if (recommended) {
+      const preferred = models.find(model => model.id === recommended);
+      if (preferred) preferred.recommended = true;
+    }
+    return NextResponse.json({ models, recommendedId: recommended }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') return errorJson('The provider catalog request timed out after 12 seconds.', 504);
     return errorJson('Could not reach the selected provider catalog.', 502);

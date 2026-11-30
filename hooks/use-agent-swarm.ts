@@ -73,9 +73,9 @@ interface UseAgentSwarmReturn {
   releaseDecision: () => void;
 }
 
-interface CandidateState {
+interface ActionSample {
   action: SwarmAction;
-  since: number;
+  at: number;
   decision: SwarmDecision;
 }
 
@@ -101,7 +101,8 @@ export function useAgentSwarm({
   const [lastAiAt, setLastAiAt] = useState<number | null>(null);
   const [modelEpoch, setModelEpoch] = useState(0);
 
-  const candidateRef = useRef<CandidateState | null>(null);
+  /** Recent actions with timestamps. A signal must dominate this window to confirm. */
+  const historyRef = useRef<ActionSample[]>([]);
   const confirmedRef = useRef<SwarmDecision>(WAIT_DECISION);
   const confirmedUntilRef = useRef(0);
   const busyRef = useRef(false);
@@ -156,11 +157,13 @@ export function useAgentSwarm({
 
   const rawDecision = useMemo(() => synthesizeDecision(findings, snapshot), [findings, snapshot]);
 
-  // Confirmation gate: an action must stay identical for 5 seconds, then it is
-  // locked briefly so an order can settle before the swarm may change its mind.
+  // Confirmation gate. Tick data is noisy, so requiring the raw action to be
+  // byte-identical for 5 seconds meant one flickering tick reset the timer and
+  // no signal was ever released. Instead, an action must DOMINATE the last 5
+  // seconds (>=75% of samples) and be the current action before it confirms.
   useEffect(() => {
     if (!enabled) {
-      candidateRef.current = null;
+      historyRef.current = [];
       confirmedRef.current = WAIT_DECISION;
       confirmedUntilRef.current = 0;
       setCandidate(WAIT_DECISION);
@@ -169,27 +172,26 @@ export function useAgentSwarm({
       return;
     }
 
-    if (confirmedUntilRef.current > now) {
-      // Keep live analysis flowing for growth-rate selection while the last
-      // confirmed action is locked for order settlement.
-      setCandidate(rawDecision);
-      setStableForMs(SIGNAL_STABLE_MS);
-      return;
+    const history = historyRef.current;
+    const last = history[history.length - 1];
+    // Throttle samples so a burst of tick renders cannot skew the majority.
+    if (!last || now - last.at >= 250) {
+      history.push({ action: rawDecision.action, at: now, decision: rawDecision });
     }
+    while (history.length && now - history[0].at > SIGNAL_STABLE_MS) history.shift();
 
-    const current = candidateRef.current;
-    if (!current || current.action !== rawDecision.action) {
-      candidateRef.current = { action: rawDecision.action, since: now, decision: rawDecision };
-      setCandidate(rawDecision);
-      setStableForMs(0);
-      return;
-    }
+    const tally = new Map<SwarmAction, number>();
+    history.forEach(sample => tally.set(sample.action, (tally.get(sample.action) ?? 0) + 1));
+    const [dominant, count] = [...tally.entries()].sort((a, b) => b[1] - a[1])[0] ?? ['WAIT', 0];
+    const share = history.length ? count / history.length : 0;
+    const firstAt = history.find(sample => sample.action === dominant)?.at ?? now;
+    const elapsed = Math.min(now - firstAt, SIGNAL_STABLE_MS);
 
-    current.decision = rawDecision;
-    const elapsed = now - current.since;
     setCandidate(rawDecision);
-    setStableForMs(Math.min(elapsed, SIGNAL_STABLE_MS));
-    if (elapsed >= SIGNAL_STABLE_MS && confirmedRef.current.action !== rawDecision.action) {
+    setStableForMs(elapsed);
+
+    const stable = history.length >= 8 && share >= 0.75 && elapsed >= SIGNAL_STABLE_MS - 500 && rawDecision.action === dominant;
+    if (stable && confirmedUntilRef.current <= now && confirmedRef.current.action !== dominant) {
       confirmedRef.current = rawDecision;
       confirmedUntilRef.current = now + SIGNAL_LOCK_MS;
       setDecision(rawDecision);
@@ -199,7 +201,7 @@ export function useAgentSwarm({
   const releaseDecision = useCallback(() => {
     confirmedRef.current = WAIT_DECISION;
     confirmedUntilRef.current = Date.now() + SIGNAL_LOCK_MS;
-    candidateRef.current = null;
+    historyRef.current = [];
     setDecision(WAIT_DECISION);
     setCandidate(WAIT_DECISION);
     setStableForMs(0);

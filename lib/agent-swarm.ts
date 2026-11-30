@@ -60,6 +60,8 @@ export interface SwarmDecision {
   /** Short explanation of the growth-rate choice, shown in the run log. */
   rateReason?: string;
   reason: string;
+  /** The exact gate currently blocking or allowing execution. */
+  gate: string;
   votes: Partial<Record<SwarmAgentId, SwarmAction>>;
   risk: 'LOW' | 'MEDIUM' | 'HIGH';
   agentCount: number;
@@ -71,6 +73,7 @@ export const WAIT_DECISION: SwarmDecision = {
   growthRate: null,
   rateReason: 'Collecting live volatility evidence.',
   reason: 'Collecting shared agent evidence.',
+  gate: 'WARMING UP',
   votes: {},
   risk: 'LOW',
   agentCount: 0,
@@ -127,41 +130,52 @@ interface ScalpSignal {
   reason: string;
 }
 
-/** Short-horizon trigger built from the rolling last-50-tick window. */
+function emaSeries(values: number[], period: number): number[] {
+  if (!values.length) return [];
+  const k = 2 / (period + 1);
+  const out = [values[0]];
+  for (let i = 1; i < values.length; i++) out.push(values[i] * k + out[i - 1] * (1 - k));
+  return out;
+}
+
+/**
+ * Persistent scalp trend. A single tick above a range is noise; requiring the
+ * fast EMA to stay on one side of the slow EMA for three consecutive updates
+ * gives a signal that can actually survive the 5-second confirmation gate.
+ */
 function scalpPulse(snapshot: SwarmSnapshot): ScalpSignal {
   const prices = snapshot.latestPrices.filter(finite);
-  if (prices.length < 20) {
+  if (prices.length < 25) {
     return { action: 'WAIT', confidence: 40, reason: `Scalp window warming up (${prices.length}/50 ticks).` };
   }
-  const last = prices[prices.length - 1];
-  const reference = prices.slice(-11, -1); // 10 ticks before the newest one
-  const low = Math.min(...reference);
-  const high = Math.max(...reference);
-  const mean = reference.reduce((sum, price) => sum + price, 0) / reference.length;
-  const volPercent = finite(snapshot.realizedVolatilityPercent) ? Math.abs(snapshot.realizedVolatilityPercent as number) : 0;
-  const band = Math.max((volPercent / 100) * Math.abs(last) * 1.5, Math.abs(last) * 1e-6);
-  const move3 = last - prices[Math.max(0, prices.length - 4)];
-  const upBias = snapshot.ups >= snapshot.downs;
-  const detail = `last ${last.toFixed(5)} vs 10-tick ${low.toFixed(5)}–${high.toFixed(5)} (mean ${mean.toFixed(5)}) · 3-tick move ${move3.toFixed(5)} · band ${band.toFixed(5)}`;
+  const fast = emaSeries(prices, 5);
+  const slow = emaSeries(prices, 20);
+  // Hysteresis scales with one-tick realized volatility, so the trigger does
+  // not fire on ordinary tick noise but still reacts to a real short trend.
+  const volFraction = Math.abs(snapshot.realizedVolatilityPercent ?? 0) / 100;
+  const epsilon = Math.max(volFraction * 0.15, 1e-7);
+  const directionAt = (index: number): -1 | 0 | 1 => {
+    const ratio = fast[index] / Math.max(Math.abs(slow[index]), 1e-12);
+    if (ratio > 1 + epsilon) return 1;
+    if (ratio < 1 - epsilon) return -1;
+    return 0;
+  };
+  const indices = [prices.length - 3, prices.length - 2, prices.length - 1];
+  const directions = indices.map(directionAt);
+  const up = directions.every(direction => direction === 1);
+  const down = directions.every(direction => direction === -1);
+  const detail = `EMA5 ${fast[fast.length - 1].toFixed(5)} vs EMA20 ${slow[slow.length - 1].toFixed(5)} · 3-update direction ${directions.join(',')} · noise band ${(epsilon * 100).toFixed(4)}%`;
 
-  if (last > high + band * 0.2 && upBias) {
-    return { action: 'BUY', confidence: 78, reason: `Scalp breakout above the 10-tick range. ${detail}` };
-  }
-  if (last < low - band * 0.2 && !upBias) {
-    return { action: 'CLOSE', confidence: 78, reason: `Scalp breakdown below the 10-tick range. ${detail}` };
-  }
-  if (move3 > band * 0.75 && upBias) {
-    return { action: 'BUY', confidence: 64, reason: `Short upward pulse inside the 50-tick window. ${detail}` };
-  }
-  if (move3 < -band * 0.75 && !upBias) {
-    return { action: 'CLOSE', confidence: 64, reason: `Short downward pulse inside the 50-tick window. ${detail}` };
-  }
-  return { action: 'WAIT', confidence: 45, reason: `No scalp trigger yet. ${detail}` };
+  if (up) return { action: 'BUY', confidence: 82, reason: `Persistent upward scalp trend. ${detail}` };
+  if (down) return { action: 'CLOSE', confidence: 82, reason: `Persistent downward scalp trend. ${detail}` };
+  return { action: 'WAIT', confidence: 45, reason: `No persistent 3-update trend yet. ${detail}` };
 }
 
 function mapScalpAction(action: ScalpSignal['action'], hasPosition: boolean): SwarmAction {
   if (action === 'BUY' && hasPosition) return 'HOLD';
   if (action === 'CLOSE' && !hasPosition) return 'WAIT';
+  // A quiet tape is not a sell instruction while a contract is open.
+  if (action === 'WAIT' && hasPosition) return 'HOLD';
   return action;
 }
 
@@ -294,15 +308,31 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
     confidence = Math.round(share('BUY') * 100);
   }
 
-  // A high-conviction barrier/entry/volatility warning is a veto, not just another vote.
+  // Only concrete risk gates veto a trade. Volatility changes the chosen rate,
+  // it must not silently block every entry in an active market.
   const riskFinding = active.find(finding =>
-    (finding.agent === 'barrier' || finding.agent === 'entry' || finding.agent === 'spike' || finding.agent === 'volatility') &&
-    finding.confidence >= 70 &&
+    (finding.agent === 'barrier' || finding.agent === 'entry' || finding.agent === 'spike') &&
+    finding.confidence >= 80 &&
     (finding.action === 'WAIT' || finding.action === 'CLOSE'));
   if (riskFinding) {
     action = snapshot.hasPosition ? 'CLOSE' : 'WAIT';
     confidence = Math.max(confidence, riskFinding.confidence);
   }
+
+  const scalp = scalpPulse(snapshot);
+  const gate = riskFinding
+    ? snapshot.hasPosition
+      ? `RISK EXIT · ${riskFinding.agent} CLOSE`
+      : `VETO · ${riskFinding.agent} WAIT`
+    : !hasConsensus
+      ? 'NEED 2 DIRECTIONAL AGENTS'
+      : action === 'BUY'
+        ? `BUY · ${scalp.reason.slice(0, 96)}`
+        : action === 'CLOSE'
+          ? `CLOSE · ${scalp.reason.slice(0, 96)}`
+          : snapshot.hasPosition
+            ? 'HOLD · WAITING FOR DOWN TREND'
+            : `WAIT · ${scalp.reason.slice(0, 96)}`;
 
   // Growth rate is a volatility decision, not a popularity contest. The local
   // volatility agent owns the choice from the live option list; model agents
@@ -349,7 +379,7 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
       ? 'MEDIUM'
       : 'LOW';
 
-  return { action, confidence, growthRate, rateReason, reason: topReasons, votes, risk, agentCount: active.length };
+  return { action, confidence, growthRate, rateReason, reason: topReasons, gate, votes, risk, agentCount: active.length };
 }
 
 function normalizeAction(value: unknown): SwarmAction | null {

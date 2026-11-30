@@ -65,6 +65,10 @@ export async function POST(request: Request) {
     ? 'You are a cautious market-data analyst. Return only valid JSON matching the requested schema. Never promise outcomes or direct trades.'
     : 'You are a cautious descriptive market-data analyst. Never promise outcomes or direct trades.';
   const maxTokens = wantsJson ? 320 : 220;
+  const isGroq = provider === 'Groq';
+  // Groq recommends putting GPT-OSS instructions in the user message and
+  // disabling reasoning output so the JSON verdict is the only response text.
+  const isGroqGptOss = isGroq && /^openai\/gpt-oss/.test(model);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
@@ -82,12 +86,13 @@ export async function POST(request: Request) {
         },
         body: JSON.stringify({
           model,
-          messages: [
-            { role: 'system', content: systemMessage },
-            { role: 'user', content: prompt },
-          ],
+          messages: isGroqGptOss
+            ? [{ role: 'user', content: `${systemMessage}\n\n${prompt}` }]
+            : [{ role: 'system', content: systemMessage }, { role: 'user', content: prompt }],
           temperature: 0.2,
-          max_tokens: maxTokens,
+          max_completion_tokens: maxTokens,
+          ...(isGroq && wantsJson && /(llama|qwen|gpt-oss)/i.test(model) ? { response_format: { type: 'json_object' } } : {}),
+          ...(isGroqGptOss ? { reasoning_effort: 'low', include_reasoning: false } : {}),
         }),
         signal: controller.signal,
         cache: 'no-store',
@@ -120,9 +125,11 @@ export async function POST(request: Request) {
 
     let text = '';
     if (provider === 'Groq' || provider === 'OpenRouter') {
-      const choices = data?.choices as Array<{ message?: { content?: unknown } }> | undefined;
+      const choices = data?.choices as Array<{ message?: { content?: unknown; reasoning?: unknown } }> | undefined;
       const content = choices?.[0]?.message?.content;
+      const reasoning = choices?.[0]?.message?.reasoning;
       if (typeof content === 'string') text = content;
+      else if (typeof reasoning === 'string') text = reasoning.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
     } else {
       const candidates = data?.candidates as Array<{ content?: { parts?: Array<{ text?: unknown }> } }> | undefined;
       text = candidates?.[0]?.content?.parts?.map(part => typeof part.text === 'string' ? part.text : '').join('') ?? '';
