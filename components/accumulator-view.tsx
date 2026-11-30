@@ -458,7 +458,7 @@ export function AccumulatorView({
   return (
     <main
       className={`flex flex-col max-lg:h-dvh lg:overflow-visible ${
-        stationMode ? 'dark bg-[#060a10] text-slate-100' : editMode ? 'bg-muted/50' : 'bg-background'
+        stationMode ? 'h-dvh min-h-0 overflow-hidden dark bg-[#060a10] text-slate-100' : editMode ? 'bg-muted/50' : 'bg-background'
       }`}
     >
       {editMode ? (
@@ -489,6 +489,8 @@ export function AccumulatorView({
           stake={stake}
           onStakeChange={setStake}
           growthRate={growthRate}
+          setGrowthRate={setGrowthRate}
+          growthRateOptions={growthRateOptions}
           proposal={proposal}
           activePosition={activeAccuPosition}
           onBuy={handleBuy}

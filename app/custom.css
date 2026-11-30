@@ -171,3 +171,92 @@
     animation: none;
   }
 }
+
+
+/* Compact no-scroll robot workstation. All sizing is scoped to station mode. */
+.agent-station {
+  height: 100%;
+  min-height: 0;
+  overscroll-behavior: none;
+  isolation: isolate;
+}
+.agent-shell { min-height: 0; }
+.station-main { min-height: 0; }
+.agent-orbit {
+  width: min(100%, 39vh, 430px);
+  aspect-ratio: 1;
+}
+.orbit-grid {
+  opacity: .55;
+  background-image: linear-gradient(rgba(34,211,238,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(34,211,238,.025) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse, #000 12%, transparent 78%);
+}
+.orbit-ring {
+  fill: none;
+  stroke: rgba(103,232,249,.17);
+  stroke-width: .35;
+  stroke-dasharray: 1.1 1.4;
+}
+.orbit-spoke {
+  stroke: rgba(103,232,249,.11);
+  stroke-width: .24;
+  stroke-dasharray: 1 1.3;
+}
+.agent-robot {
+  width: clamp(42px, 5vw, 58px);
+  height: clamp(42px, 5vw, 58px);
+  box-shadow: 0 0 18px rgba(34,211,238,.08), inset 0 0 12px rgba(34,211,238,.035);
+}
+.master-core {
+  width: clamp(72px, 7vw, 88px);
+  height: clamp(72px, 7vw, 88px);
+}
+.orbit-packet {
+  animation: packet-fade 1.5s cubic-bezier(.22,.7,.2,1) forwards;
+}
+.agent-station .station-chart { overflow: hidden; }
+.agent-station .station-chart > .relative {
+  height: 100% !important;
+  min-height: 0 !important;
+}
+.agent-station .station-chart #accumulator-chart {
+  height: 100%;
+  min-height: 0;
+}
+@keyframes packet-fade {
+  0% { opacity: 0; transform: scale(.55); }
+  12% { opacity: 1; }
+  80% { opacity: 1; transform: scale(1.25); }
+  100% { left: 50%; top: 50%; opacity: 0; transform: scale(.75); }
+}
+@media (max-width: 700px) {
+  .agent-station { padding-top: 3px; padding-bottom: 3px; }
+  .agent-shell { gap: 4px; }
+  .station-main {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: minmax(164px, .72fr) minmax(260px, 1fr);
+    gap: 4px;
+  }
+  .agent-orbit { width: min(82%, 27vh, 300px); }
+  .agent-robot { width: 42px; height: 42px; }
+  .master-core { width: 70px; height: 70px; }
+  .station-side {
+    grid-template-rows: auto minmax(90px, 1fr) minmax(66px, .7fr) !important;
+    gap: 4px;
+  }
+  .metric-extra { display: none; }
+}
+@media (max-width: 380px) {
+  .station-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .station-main { grid-template-rows: minmax(150px,.65fr) minmax(260px,1fr); }
+  .signal-panel { grid-template-columns: minmax(0,1fr) minmax(100px,.8fr); }
+  .agent-orbit { width: min(76%, 25vh, 270px); }
+}
+@media (max-height: 720px) and (min-width: 701px) {
+  .agent-orbit { width: min(100%, 34vh, 380px); }
+  .station-metrics > div { padding-top: 3px; padding-bottom: 3px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .orbit-packet { animation: none; }
+}

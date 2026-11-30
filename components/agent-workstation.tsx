@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, Bot, BrainCircuit,
   Check, ChevronDown, CircleDot, Cpu, Gauge, LockKeyhole, Radar, Settings2,
@@ -13,19 +13,28 @@ import type { GrowthRate, OpenPosition } from '../lib/types';
 import type { AccumulatorProposalInfo } from '../hooks/use-accumulator-proposal';
 import { getSymbolDisplayName } from '../lib/active-symbols-display-names';
 
-const providers = ['Groq', 'Google Gemini'];
+const providers = ['Groq', 'OpenRouter', 'Google Gemini'];
 const agentSpecs = [
-  { id: 'vol', title: 'Volatility scout', role: 'Market selection', icon: Radar, task: 'Rank the connected symbol universe by realized tick variability and available history. Do not label a market safe; favor longer observed samples and flag unstable conditions.', color: 'text-cyan-300' },
-  { id: 'spike', title: 'Spike observer', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest absolute tick move with the recent mean absolute move. Flag outliers and uncertainty; never claim to predict a spike.', color: 'text-orange-300' },
-  { id: 'indicators', title: 'Indicator desk', role: 'Trend / momentum', icon: Waves, task: 'Calculate MACD from the observed price series and report its direction and warm-up/data limitations. Indicators describe history, not a guaranteed signal.', color: 'text-violet-300' },
-  { id: 'ticks', title: 'Tick statistician', role: 'Tick distribution', icon: Signal, task: 'Summarize sample size, last-digit frequencies and recent direction counts for the active symbol. Keep sample window and missing-data caveats visible.', color: 'text-blue-300' },
-  { id: 'barrier', title: 'Barrier monitor', role: 'Contract geometry', icon: Gauge, task: 'Track live spot against the quoted upper/lower barriers and state distance in price units. A barrier touch/cross can end an Accumulator with the stake lost.', color: 'text-amber-300' },
-  { id: 'entry', title: 'Entry / exit reviewer', role: 'Rule checklist', icon: ShieldAlert, task: 'Summarize observable entry conditions and exit risk for a human decision. Never submit, sell, or close a contract.', color: 'text-emerald-300' },
-  { id: 'master', title: 'Master desk', role: 'Decision synthesis', icon: BrainCircuit, task: 'Combine specialist observations, surface disagreement and uncertainty, and present a review. Execution remains manual; no agent is permitted to place or close trades.', color: 'text-fuchsia-300' },
+  { id: 'vol', title: 'Volatility scout', short: 'VOL', role: 'Market selection', icon: Radar, task: 'Describe realized tick variability and available sample depth for the active symbol. Do not claim the market is safe or rank symbols without observed data.', color: 'text-cyan-300' },
+  { id: 'spike', title: 'Spike observer', short: 'SPIKE', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest absolute tick move with its recent mean. Flag outliers and uncertainty; never claim to predict a spike.', color: 'text-orange-300' },
+  { id: 'indicators', title: 'Indicator desk', short: 'MACD', role: 'Trend / momentum', icon: Waves, task: 'Describe MACD direction and data warm-up limitations. Indicators describe history, not a guaranteed signal.', color: 'text-violet-300' },
+  { id: 'ticks', title: 'Tick statistician', short: 'TICKS', role: 'Tick distribution', icon: Signal, task: 'Summarize sample size, last-digit frequencies and recent direction counts. Keep sample-window caveats visible.', color: 'text-blue-300' },
+  { id: 'barrier', title: 'Barrier monitor', short: 'BARRIER', role: 'Contract geometry', icon: Gauge, task: 'Track live spot against quoted upper/lower barriers and state distances. A touch/cross can end an Accumulator with the stake lost.', color: 'text-amber-300' },
+  { id: 'entry', title: 'Entry / exit reviewer', short: 'ENTRY', role: 'Human checklist', icon: ShieldAlert, task: 'Explain the transparent local review checklist and current exit risks for a human decision. Never submit, sell, or close a contract.', color: 'text-emerald-300' },
+  { id: 'master', title: 'Master agent', short: 'MASTER', role: 'Synthesis · manual only', icon: BrainCircuit, task: 'Combine specialist observations, surface disagreement and uncertainty, and present a review. Trading decisions and execution remain manual.', color: 'text-fuchsia-300' },
 ];
+const orbitPositions: Record<string, { left: number; top: number }> = {
+  vol: { left: 50, top: 10 },
+  spike: { left: 82, top: 29 },
+  indicators: { left: 82, top: 71 },
+  ticks: { left: 50, top: 90 },
+  barrier: { left: 18, top: 71 },
+  entry: { left: 18, top: 29 },
+};
 
 type SavedModel = { provider: string; model: string; key: string };
 type AgentModelMap = Record<string, string>;
+type CatalogModel = { id: string; name: string; free?: boolean };
 
 function ema(values: number[], period: number) {
   if (values.length === 0) return [];
@@ -41,7 +50,7 @@ function idLabel(symbol?: string) { return symbol?.replace(/[^a-z0-9]/gi, '').sl
 
 export function AgentWorkstation({
   chart, prices = [], pipSize = 2, symbol, symbols, onSymbolChange, connected, loading, error,
-  stake, onStakeChange, growthRate, proposal, activePosition, onBuy, onClose,
+  stake, onStakeChange, growthRate, setGrowthRate, growthRateOptions, proposal, activePosition, onBuy, onClose,
   buying, closing, authenticated,
 }: {
   chart: ReactNode;
@@ -56,6 +65,8 @@ export function AgentWorkstation({
   stake: string;
   onStakeChange: (value: string) => void;
   growthRate: GrowthRate;
+  setGrowthRate: (rate: GrowthRate) => void;
+  growthRateOptions: { value: number }[];
   proposal: AccumulatorProposalInfo | null;
   activePosition: OpenPosition | null;
   onBuy: () => void;
@@ -66,8 +77,12 @@ export function AgentWorkstation({
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [provider, setProvider] = useState(providers[0]);
-  const [modelName, setModelName] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [catalog, setCatalog] = useState<CatalogModel[]>([]);
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const [catalogError, setCatalogError] = useState('');
+  const [selectedCatalogId, setSelectedCatalogId] = useState('');
+  const [customModelId, setCustomModelId] = useState('');
   const [models, setModels] = useState<SavedModel[]>([]);
   const [assignments, setAssignments] = useState<AgentModelMap>({});
   const [events, setEvents] = useState<{ id: number; agent: string; message: string; time: string }[]>([]);
@@ -76,6 +91,7 @@ export function AgentWorkstation({
   const [analysisErrors, setAnalysisErrors] = useState<Record<string, string>>({});
   const [transferPacket, setTransferPacket] = useState<{ id: number; from: string } | null>(null);
   const [aiCooldown, setAiCooldown] = useState(false);
+  const [selectedAgentId, setSelectedAgentId] = useState('master');
 
   useEffect(() => {
     try {
@@ -95,17 +111,16 @@ export function AgentWorkstation({
     const macdSignal = signalLine.length ? signalLine[signalLine.length - 1] : null;
     const returns = data.slice(1).map((p, i) => (p - data[i]) / Math.max(Math.abs(data[i]), 1e-12));
     const priorMoves = returns.slice(-21, -1).map(Math.abs);
-    const recentAbs = priorMoves;
-    const avgAbs = recentAbs.length ? recentAbs.reduce((a, b) => a + b, 0) / recentAbs.length : 0;
+    const avgAbs = priorMoves.length ? priorMoves.reduce((a, b) => a + b, 0) / priorMoves.length : 0;
     const lastReturn = returns.at(-1) ?? null;
     const spikeRatio = lastReturn !== null && avgAbs > 0 ? Math.abs(lastReturn) / avgAbs : null;
     const digits = data.slice(-100).map(p => Math.abs(Math.round(p * 10 ** pipSize)) % 10);
     const freq = Array.from({ length: 10 }, (_, d) => digits.filter(x => x === d).length);
     const ups = returns.slice(-50).filter(x => x > 0).length;
     const downs = returns.slice(-50).filter(x => x < 0).length;
-    const mean = returns.length ? returns.slice(-50).reduce((a,b)=>a+b,0) / Math.min(50, returns.length) : 0;
-    const vol = returns.length > 1 ? Math.sqrt(returns.slice(-50).reduce((a,b)=>a+(b-mean)**2,0) / Math.min(50, returns.length-1)) * 100 : null;
-    return { data, macd, macdSignal, lastReturn, spikeRatio, avgAbs, digits: digits.length, freq, ups, downs, vol };
+    const mean = returns.length ? returns.slice(-50).reduce((a, b) => a + b, 0) / Math.min(50, returns.length) : 0;
+    const vol = returns.length > 1 ? Math.sqrt(returns.slice(-50).reduce((a, b) => a + (b - mean) ** 2, 0) / Math.min(50, returns.length - 1)) * 100 : null;
+    return { data, macd, macdSignal, spikeRatio, digits: digits.length, freq, ups, downs, vol };
   }, [prices, pipSize]);
 
   const spot = analytics.data.at(-1) ?? null;
@@ -117,26 +132,45 @@ export function AgentWorkstation({
   const spikeFlag = analytics.spikeRatio !== null && analytics.spikeRatio >= 3;
   const trend = analytics.macd === null || analytics.macdSignal === null ? 'Warming up' : analytics.macd > analytics.macdSignal ? 'MACD above signal' : 'MACD below signal';
   const marketName = symbol?.underlying_symbol ? getSymbolDisplayName(symbol.underlying_symbol) : 'Market';
-  const receivedSpecialistCount = agentSpecs.filter(a => a.id !== 'master' && Boolean(analysisResults[a.id])).length;
   const anyAnalysisBusy = Object.values(analysisBusy).some(Boolean);
+  const selectedAgent = agentSpecs.find(a => a.id === selectedAgentId) || agentSpecs[6];
+  const selectedModel = models.find(m => `${m.provider} / ${m.model}` === assignments[selectedAgent.id]);
+  const selectedModelSupported = Boolean(selectedModel && providers.includes(selectedModel.provider));
 
   const pushEvent = (agent: string, message: string) => {
-    setEvents(prev => [{ id: Date.now(), agent, message, time: new Date().toLocaleTimeString() }, ...prev].slice(0, 8));
+    setEvents(prev => [{ id: Date.now(), agent, message, time: new Date().toLocaleTimeString() }, ...prev].slice(0, 6));
   };
   useEffect(() => {
     if (!connected) return;
-    pushEvent('Volatility scout', analytics.data.length < 30 ? `Collecting sample on ${marketName}; ${analytics.data.length}/30 ticks.` : `Active-symbol sample ${analytics.data.length} ticks; realized variability ${fmt(analytics.vol, 4)}%.`);
-    // The app currently streams only the selected market; don't pretend to rank an unobserved universe.
+    pushEvent('Market', `${marketName} · ${analytics.data.length} observed ticks · ${fmt(analytics.vol, 4)}% realized variability.`);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, symbol?.underlying_symbol, analytics.data.length]);
-  useEffect(() => {
-    if (!connected || analytics.data.length === 0) return;
-    const timer = window.setInterval(() => {
-      if (spikeFlag) pushEvent('Spike observer', `Outlier flag: latest move is ${fmt(analytics.spikeRatio, 1)}× its recent mean absolute move. This is retrospective, not a forecast.`);
-      else pushEvent('Indicator desk', `${trend}; ${analytics.data.length} observed ticks in the current window.`);
-    }, 4500);
-    return () => window.clearInterval(timer);
-  }, [connected, analytics.data.length, spikeFlag, analytics.spikeRatio, trend]);
+
+  const readings = {
+    vol: { status: analytics.data.length >= 30 ? 'READY' : 'WARM-UP', finding: `${idLabel(symbol?.underlying_symbol)} · ${analytics.data.length} ticks · ${fmt(analytics.vol, 4)}% variability.` },
+    spike: { status: spikeFlag ? 'OUTLIER' : analytics.data.length >= 30 ? 'CLEAR' : 'WARM-UP', finding: analytics.spikeRatio === null ? 'Collecting prior moves.' : `${fmt(analytics.spikeRatio, 1)}× the recent mean move; retrospective, not a forecast.` },
+    indicators: { status: analytics.macd === null ? 'WARM-UP' : 'CALCULATED', finding: `${trend} · MACD ${fmt(analytics.macd, 5)} · signal ${fmt(analytics.macdSignal, 5)}.` },
+    ticks: { status: analytics.digits >= 30 ? 'READY' : 'WARM-UP', finding: `${analytics.data.length} prices · ${analytics.ups} up / ${analytics.downs} down · ${analytics.digits} digit samples.` },
+    barrier: { status: !proposal ? 'NO QUOTE' : proposal.hasCrossedBarrier ? 'CROSSED' : barrierNear ? 'NEAR' : 'IN RANGE', finding: proposal ? `High gap ${fmt(highGap, 5)} · low gap ${fmt(lowGap, 5)}. Barrier touch/cross can end the contract.` : 'Waiting for quote/barriers.' },
+    entry: { status: spikeFlag || barrierNear || proposal?.hasCrossedBarrier ? 'REVIEW' : 'HUMAN', finding: spikeFlag ? 'Recent outlier: pause for human review.' : proposal?.hasCrossedBarrier ? 'Barrier crossed: inspect position manually.' : barrierNear ? 'Spot within 10 pip increments of a barrier.' : 'Checklist only; human decision required.' },
+    master: { status: activePosition ? 'POSITION OPEN' : proposal ? 'REVIEW' : 'WAITING', finding: activePosition ? `Contract #${activePosition.contract_id} · exit remains manual.` : proposal ? `Quoted max payout ${fmt(proposal.maxPayout, 2)} USD.` : 'Waiting for a valid quote.' },
+  } as const;
+
+  const tradeSignal = activePosition
+    ? (proposal?.hasCrossedBarrier || barrierNear || spikeFlag ? 'CLOSE REVIEW' : 'HOLD / MONITOR')
+    : !connected || !proposal || analytics.data.length < 30 || analytics.macd === null || analytics.macdSignal === null || spikeFlag || barrierNear || proposal?.hasCrossedBarrier || analytics.macd <= analytics.macdSignal
+      ? 'WAIT'
+      : 'BUY CANDIDATE';
+  const signalReason = activePosition
+    ? tradeSignal === 'CLOSE REVIEW' ? 'Barrier proximity, a barrier crossing or a recent outlier needs your review.' : 'No local risk flag; continue monitoring. This is not a safety guarantee.'
+    : tradeSignal === 'BUY CANDIDATE'
+      ? 'Checklist: 30+ ticks, MACD above signal, no 3× outlier, and no near-barrier flag.'
+      : !connected || !proposal ? 'Waiting for a live connection and valid Accumulator quote.'
+        : analytics.data.length < 30 || analytics.macd === null || analytics.macdSignal === null ? 'Collecting enough tick history and MACD warm-up data.'
+          : spikeFlag ? 'Recent move outlier: pause for human review.'
+            : barrierNear || proposal?.hasCrossedBarrier ? 'Barrier risk is near or crossed: review before any action.'
+              : 'The local entry checklist is not aligned; wait for a new review.';
+  const signalTone = tradeSignal === 'BUY CANDIDATE' ? 'text-emerald-300' : tradeSignal === 'CLOSE REVIEW' ? 'text-rose-300' : tradeSignal === 'HOLD / MONITOR' ? 'text-cyan-200' : 'text-amber-200';
 
   const saveModels = (next: SavedModel[]) => {
     setModels(next);
@@ -147,182 +181,151 @@ export function AgentWorkstation({
     setAssignments(next);
     try { sessionStorage.setItem('macx-agent-assignments-v1', JSON.stringify(next)); } catch { /* Memory-only fallback. */ }
   };
-  const addModel = () => {
-    if (!modelName.trim() || !apiKey.trim()) return;
-    const next = [...models, { provider, model: modelName.trim(), key: apiKey.trim() }];
-    saveModels(next); setModelName(''); setApiKey('');
-    pushEvent('Settings', `${provider} / ${modelName.trim()} saved for this tab session and available for explicit analysis.`);
+  const loadCatalog = async () => {
+    if (!apiKey.trim() || catalogBusy) return;
+    setCatalogBusy(true); setCatalogError(''); setCatalog([]); setSelectedCatalogId('');
+    try {
+      const response = await fetch('/api/agent-models', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        body: JSON.stringify({ provider, apiKey: apiKey.trim() }),
+      });
+      const payload = await response.json().catch(() => ({})) as { models?: CatalogModel[]; error?: string };
+      if (!response.ok || !payload.models) throw new Error(payload.error || `Model catalog request failed (${response.status}).`);
+      setCatalog(payload.models);
+      if (payload.models[0]) setSelectedCatalogId(payload.models[0].id);
+      if (!payload.models.length) setCatalogError('No matching chat models were returned. Try a custom model ID.');
+      else pushEvent('Model catalog', `${payload.models.length} ${provider} model choices loaded.`);
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : 'Could not load the model catalog.');
+    } finally { setCatalogBusy(false); }
   };
-  const runAgentAnalysis = async (agent: (typeof agentSpecs)[number], finding: string) => {
-    const selected = models.find(m => `${m.provider} / ${m.model}` === assignments[agent.id]);
-    if (!selected || !['Groq', 'Google Gemini'].includes(selected.provider) || anyAnalysisBusy || aiCooldown) return;
-    setAnalysisBusy(prev => ({ ...prev, [agent.id]: true }));
-    setAiCooldown(true);
-    window.setTimeout(() => setAiCooldown(false), 5_000);
-    setAnalysisErrors(prev => ({ ...prev, [agent.id]: '' }));
-    pushEvent(agent.title, `Explicit ${selected.provider} analysis requested for ${marketName}.`);
-    const specialistReports = agent.id === 'master'
+  const modelToSave = selectedCatalogId === '__custom' ? customModelId.trim() : selectedCatalogId;
+  const addModel = () => {
+    if (!modelToSave || !apiKey.trim()) return;
+    saveModels([...models, { provider, model: modelToSave, key: apiKey.trim() }]);
+    pushEvent('Settings', `${provider} / ${modelToSave} saved in this tab.`);
+    setSelectedAgentId('master'); setSelectedCatalogId(''); setCustomModelId(''); setApiKey('');
+  };
+  const runAgentAnalysis = async () => {
+    if (!selectedModel || !providers.includes(selectedModel.provider) || anyAnalysisBusy || aiCooldown) return;
+    setAnalysisBusy(prev => ({ ...prev, [selectedAgent.id]: true }));
+    setAiCooldown(true); window.setTimeout(() => setAiCooldown(false), 5_000);
+    setAnalysisErrors(prev => ({ ...prev, [selectedAgent.id]: '' }));
+    pushEvent(selectedAgent.title, `Explicit ${selectedModel.provider} analysis requested.`);
+    const specialistReports = selectedAgent.id === 'master'
       ? Object.fromEntries(agentSpecs.filter(a => a.id !== 'master').map(a => [a.title, analysisResults[a.id]?.slice(0, 700) || 'No external report received yet.']))
       : undefined;
     const context = JSON.stringify({
-      market: marketName,
-      symbol: symbol?.underlying_symbol,
-      observedFinding: finding,
+      market: marketName, symbol: symbol?.underlying_symbol, observedFinding: readings[selectedAgent.id as keyof typeof readings].finding,
       localMetrics: {
-        sampleTicks: analytics.data.length,
-        latestPrices: analytics.data.slice(-40),
-        realizedVolatilityPercent: analytics.vol,
-        macd: analytics.macd,
-        macdSignal: analytics.macdSignal,
-        spikeRatioVsRecentMean: analytics.spikeRatio,
-        spot,
-        upperBarrier: proposal?.highBarrier ?? null,
-        lowerBarrier: proposal?.lowBarrier ?? null,
+        sampleTicks: analytics.data.length, latestPrices: analytics.data.slice(-40), realizedVolatilityPercent: analytics.vol,
+        macd: analytics.macd, macdSignal: analytics.macdSignal, spikeRatioVsRecentMean: analytics.spikeRatio,
+        spot, upperBarrier: proposal?.highBarrier ?? null, lowerBarrier: proposal?.lowBarrier ?? null,
         barrierCrossed: proposal?.hasCrossedBarrier ?? false,
-      },
-      specialistReports,
+      }, specialistReports,
     });
     try {
       const response = await fetch('/api/agent-analysis', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify({ provider: selected.provider, model: selected.model, apiKey: selected.key, task: agent.task, context }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        body: JSON.stringify({ provider: selectedModel.provider, model: selectedModel.model, apiKey: selectedModel.key, task: selectedAgent.task, context }),
       });
       const payload = await response.json().catch(() => ({})) as { text?: string; error?: string };
       if (!response.ok || !payload.text) throw new Error(payload.error || `Analysis failed (${response.status}).`);
-      setAnalysisResults(prev => ({ ...prev, [agent.id]: payload.text || '' }));
-      if (agent.id !== 'master') setTransferPacket({ id: Date.now(), from: agent.id });
-      pushEvent(agent.title, `${selected.provider} report received and routed to Master desk.`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Could not complete provider analysis.';
-      setAnalysisErrors(prev => ({ ...prev, [agent.id]: message }));
-      pushEvent(agent.title, `Provider analysis failed: ${message}`);
-    } finally {
-      setAnalysisBusy(prev => ({ ...prev, [agent.id]: false }));
-    }
+      setAnalysisResults(prev => ({ ...prev, [selectedAgent.id]: payload.text || '' }));
+      if (selectedAgent.id !== 'master') setTransferPacket({ id: Date.now(), from: selectedAgent.id });
+      pushEvent(selectedAgent.title, `${selectedModel.provider} response delivered to the Master agent.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not complete provider analysis.';
+      setAnalysisErrors(prev => ({ ...prev, [selectedAgent.id]: message }));
+      pushEvent(selectedAgent.title, `Analysis failed: ${message}`);
+    } finally { setAnalysisBusy(prev => ({ ...prev, [selectedAgent.id]: false })); }
   };
   const closePosition = () => { if (activePosition) onClose(activePosition.contract_id, activePosition.bid_price); };
+  const latestEvent = events[0];
+  const barrierWarning = proposal?.hasCrossedBarrier || barrierNear;
 
   return (
-    <div className="agent-station min-h-0 flex-1 overflow-y-auto px-3 pb-5 pt-3 sm:px-5 lg:px-7">
-      <div className="mx-auto max-w-[1800px] space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-400/15 bg-[#08111b] px-4 py-3 shadow-[0_0_35px_rgba(0,220,255,.04)]">
-          <div className="flex items-center gap-3">
-            <div className="relative grid h-10 w-10 place-items-center rounded-xl border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-5 w-5 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-emerald-400"/></div>
-            <div><div className="font-mono text-sm font-bold tracking-[.18em] text-slate-100">MACX // AGENT STATION</div><div className="font-mono text-[10px] tracking-wider text-slate-500">DERIV ACCUMULATOR · LIVE OBSERVATION · HUMAN-CONTROLLED EXECUTION</div></div>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className={`flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[10px] ${connected ? 'border-emerald-400/20 bg-emerald-400/5 text-emerald-300' : 'border-rose-400/20 bg-rose-400/5 text-rose-300'}`}><span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`}/>{connected ? 'MARKET LINK UP' : 'LINK OFFLINE'}</span>
-            <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)} className="border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"><Settings2 className="mr-2 h-4 w-4"/>Models <span className="ml-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">{models.length}</span></Button>
-          </div>
+    <div className="agent-station flex min-h-0 flex-1 overflow-hidden px-2 py-1.5 sm:px-3">
+      <div className="agent-shell mx-auto flex h-full min-h-0 w-full max-w-[1800px] flex-col gap-1.5">
+        <header className="station-header flex shrink-0 items-center justify-between gap-2 rounded-lg border border-cyan-400/15 bg-[#08111b] px-2.5 py-1.5">
+          <div className="flex min-w-0 items-center gap-2"><div className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-4 w-4 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400"/></div><div className="min-w-0"><div className="truncate font-mono text-[11px] font-bold tracking-[.16em] text-slate-100">MACX // AGENT STATION</div><div className="hidden font-mono text-[8px] tracking-wider text-slate-500 sm:block">LIVE OBSERVATION · MANUAL EXECUTION</div></div></div>
+          <div className="flex shrink-0 items-center gap-1.5"><span className={`flex items-center gap-1 rounded-full border px-2 py-1 font-mono text-[8px] ${connected ? 'border-emerald-400/20 bg-emerald-400/5 text-emerald-300' : 'border-rose-400/20 bg-rose-400/5 text-rose-300'}`}><span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`}/>{connected ? 'LIVE' : 'OFFLINE'}</span><Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)} className="h-7 border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-200 hover:bg-slate-800"><Settings2 className="mr-1 h-3.5 w-3.5"/>Models <span className="ml-1 rounded bg-slate-800 px-1 text-[8px]">{models.length}</span></Button></div>
+        </header>
+
+        <div className="station-metrics grid shrink-0 grid-cols-4 gap-1 sm:grid-cols-4 lg:grid-cols-8">
+          <Metric label="MARKET" value={marketName} suffix={symbol?.underlying_symbol || ''} tone="cyan"/>
+          <Metric label="SPOT" value={fmt(spot, 5)} suffix="LIVE" tone="white"/>
+          <Metric label="TICKS" value={`${analytics.data.length}`} suffix="OBSERVED" tone="white"/>
+          <Metric label="BARRIER GAP" value={fmt(minGap, 5)} suffix={proposal ? (barrierWarning ? 'REVIEW' : 'PRICE UNITS') : 'NO QUOTE'} tone={barrierWarning ? 'red' : 'amber'}/>
+          <Metric className="metric-extra" label="REALIZED VOL" value={fmt(analytics.vol, 4)} suffix="% / TICK" tone="violet"/>
+          <Metric className="metric-extra" label="MACD / SIGNAL" value={fmt(analytics.macd, 5)} suffix={analytics.macdSignal === null ? 'WARM-UP' : fmt(analytics.macdSignal, 5)} tone="blue"/>
+          <Metric className="metric-extra" label="LAST DIGITS" value={`${analytics.digits}/100`} suffix="SAMPLE" tone="white"/>
+          <Metric className="metric-extra" label="SPIKE WATCH" value={spikeFlag ? 'OUTLIER' : 'CLEAR'} suffix={analytics.spikeRatio === null ? 'WARM-UP' : `${fmt(analytics.spikeRatio, 1)}× BASE`} tone={spikeFlag ? 'red' : 'green'}/>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8">
-          <Metric label="ACTIVE SYMBOL" value={marketName} suffix={symbol?.underlying_symbol || ''} tone="cyan"/>
-          <Metric label="LAST SPOT" value={fmt(spot, 5)} suffix="LIVE" tone="white"/>
-          <Metric label="TICK SAMPLE" value={`${analytics.data.length}`} suffix="RECENT" tone="white"/>
-          <Metric label="REALIZED VOL" value={fmt(analytics.vol, 4)} suffix="% / TICK" tone="violet"/>
-          <Metric label="MACD / SIGNAL" value={fmt(analytics.macd, 5)} suffix={analytics.macdSignal === null ? 'WARM-UP' : fmt(analytics.macdSignal, 5)} tone="blue"/>
-          <Metric label="LAST DIGITS" value={`${analytics.digits}/100`} suffix="SAMPLE" tone="white"/>
-          <Metric label="BARRIER GAP" value={fmt(minGap, 5)} suffix={proposal ? (barrierNear ? 'NEAR · HUMAN REVIEW' : 'PRICE UNITS') : 'NO QUOTE'} tone={proposal?.hasCrossedBarrier || barrierNear ? 'red' : 'amber'}/>
-          <Metric label="SPIKE WATCH" value={spikeFlag ? 'OUTLIER' : 'NORMAL'} suffix={analytics.spikeRatio === null ? 'INSUFFICIENT DATA' : `${fmt(analytics.spikeRatio, 1)}× BASE`} tone={spikeFlag ? 'red' : 'green'}/>
-        </div>
-
-        <div className="flex items-center justify-between gap-3 px-1"><div className="flex items-center gap-2"><BrainCircuit className="h-4 w-4 text-cyan-300"/><h2 className="font-mono text-xs font-bold tracking-[.18em] text-slate-200">AGENT WINDOWS · 7 SPECIALISTS</h2></div><div className="font-mono text-[9px] text-slate-500">LOCAL ANALYTICS + EXPLICIT GROQ / GEMINI CALLS · MASTER RECEIVED {receivedSpecialistCount}/6</div></div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7">
-          {agentSpecs.map((agent, i) => {
-            const Icon = agent.icon;
-            const selectedModel = models.find(m => `${m.provider} / ${m.model}` === assignments[agent.id]);
-            const aiSupported = Boolean(selectedModel && ['Groq', 'Google Gemini'].includes(selectedModel.provider));
-            let status = 'MONITORING'; let finding = 'Awaiting sufficient live data.';
-            if (agent.id === 'vol') { status = analytics.data.length >= 30 ? 'SAMPLE READY' : 'WARM-UP'; finding = `${idLabel(symbol?.underlying_symbol)} · ${analytics.data.length} ticks · ${fmt(analytics.vol,4)}% variability. Active symbol only; no full-universe rank.`; }
-            if (agent.id === 'spike') { status = spikeFlag ? 'ANOMALY FLAG' : analytics.data.length >= 30 ? 'NO FLAG' : 'WARM-UP'; finding = analytics.spikeRatio === null ? 'Collecting prior moves for comparison.' : `${fmt(analytics.spikeRatio,1)}× prior 20-move mean. ${spikeFlag ? 'Outlier; no direction forecast.' : 'Below 3× threshold.'}`; }
-            if (agent.id === 'indicators') { status = analytics.macd === null ? 'WARM-UP' : 'CALCULATED'; finding = `${trend} · MACD ${fmt(analytics.macd,5)} · signal ${fmt(analytics.macdSignal,5)}.`; }
-            if (agent.id === 'ticks') { status = analytics.digits >= 30 ? 'SAMPLE READY' : 'WARM-UP'; finding = `${analytics.data.length} prices · ${analytics.ups} up / ${analytics.downs} down · digit histogram.`; }
-            if (agent.id === 'barrier') { status = !proposal ? 'NO QUOTE' : proposal.hasCrossedBarrier ? 'BARRIER CROSSED' : barrierNear ? 'BARRIER NEAR' : 'IN RANGE'; finding = proposal ? `High gap ${fmt(highGap,5)} · low gap ${fmt(lowGap,5)}. ${barrierNear ? 'Near-barrier alert for human review.' : 'Knock-out risk remains.'}` : 'Waiting for live quote/barriers.'; }
-            if (agent.id === 'entry') { status = spikeFlag || proposal?.hasCrossedBarrier || barrierNear ? 'REVIEW / HOLD' : proposal && analytics.data.length >= 30 ? 'HUMAN REVIEW' : 'INSUFFICIENT DATA'; finding = spikeFlag ? 'Recent outlier flagged; pause for human review.' : proposal?.hasCrossedBarrier ? 'Barrier crossed; no automated action.' : barrierNear ? 'Spot is within 10 pip increments of a barrier; review manually.' : 'Assessment only; human decision required.'; }
-            if (agent.id === 'master') { status = activePosition ? 'POSITION OPEN' : proposal ? 'MANUAL REVIEW' : 'NO PROPOSAL'; finding = activePosition ? `Contract #${activePosition.contract_id} open · human manages exit.` : proposal ? `Quote ${fmt(proposal.maxPayout,2)} max payout · no auto-order.` : 'Waiting on a valid quote.'; }
-            return <article key={agent.id} title={agent.task} className="agent-card min-w-0 rounded-lg border border-cyan-400/15 bg-[#09121c] p-2.5 transition-colors hover:border-cyan-300/35" style={{'--agent-delay': `${i * 80}ms`} as React.CSSProperties}>
-              <div className="flex items-center gap-2"><div className="grid h-7 w-7 shrink-0 place-items-center rounded-md border border-slate-700 bg-slate-900"><Icon className={`h-3.5 w-3.5 ${agent.color}`}/></div><div className="min-w-0 flex-1"><h3 className="truncate text-[10px] font-semibold text-slate-100">{agent.title}</h3><p className="truncate font-mono text-[8px] uppercase tracking-wider text-slate-500">{agent.role}</p></div><span className={`max-w-[42%] truncate rounded border px-1 py-0.5 font-mono text-[7px] ${status.includes('FLAG') || status.includes('CROSSED') || status.includes('HOLD') || status.includes('NEAR') ? 'border-rose-400/25 text-rose-300' : status.includes('READY') || status.includes('CALCULATED') || status.includes('IN RANGE') ? 'border-emerald-400/20 text-emerald-300' : 'border-slate-700 text-slate-500'}`}>{status}</span></div>
-              <p className="mt-2 min-h-[30px] line-clamp-2 font-mono text-[9px] leading-relaxed text-slate-300">{finding}</p>
-              {analysisResults[agent.id] ? <div className="mt-2 rounded border border-cyan-400/15 bg-cyan-400/[.035] p-1.5"><div className="mb-1 font-mono text-[7px] uppercase tracking-wider text-cyan-300">External review · routed to master</div><p className="line-clamp-4 whitespace-pre-wrap text-[9px] leading-relaxed text-slate-300">{analysisResults[agent.id]}</p></div> : null}
-              {analysisErrors[agent.id] ? <p className="mt-1 line-clamp-2 font-mono text-[8px] text-rose-300" title={analysisErrors[agent.id]}>{analysisErrors[agent.id]}</p> : null}
-              <div className="mt-2 flex items-center gap-1.5"><Button size="sm" disabled={!aiSupported||anyAnalysisBusy||aiCooldown} onClick={()=>runAgentAnalysis(agent,finding)} className="h-6 flex-1 border border-cyan-300/20 bg-cyan-500/10 px-1.5 font-mono text-[8px] text-cyan-100 hover:bg-cyan-500/20">{analysisBusy[agent.id]?'CONTACTING…':anyAnalysisBusy||aiCooldown?'COOLDOWN':analysisResults[agent.id]?'RUN AI AGAIN':'RUN AI ANALYSIS'}</Button><span className="max-w-[43%] truncate font-mono text-[7px] text-slate-600" title={selectedModel?.model}>{selectedModel?.provider || 'Local only'}</span></div>
-              <details className="mt-1.5 border-t border-slate-800/80 pt-1.5"><summary className="cursor-pointer list-none font-mono text-[8px] text-cyan-300/70">TASK / MODEL ROUTING</summary><p className="mt-1.5 text-[9px] leading-relaxed text-slate-500">{agent.task}</p><select aria-label={`${agent.title} model routing`} value={assignments[agent.id] || ''} onChange={e => assign(agent.id,e.target.value)} className="mt-1.5 w-full truncate rounded border border-slate-800 bg-[#0d1823] px-2 py-1 font-mono text-[8px] text-slate-400"><option value="">Local analytics only</option>{models.map((m,n)=><option key={`${m.provider}-${m.model}-${n}`} value={`${m.provider} / ${m.model}`}>{m.provider} / {m.model}</option>)}</select></details>
-            </article>;
-          })}
-        </div>
-
-        <div className="grid gap-3 xl:grid-cols-[minmax(0,1.7fr)_minmax(310px,.82fr)]">
-          <section className="overflow-hidden rounded-xl border border-slate-800 bg-[#0a111a]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-2.5">
-              <div className="flex items-center gap-2"><CircleDot className="h-4 w-4 text-cyan-300"/><span className="font-mono text-xs font-semibold tracking-widest text-slate-200">PRIMARY MARKET FEED</span><span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[9px] text-slate-500">DERIV SMARTCHART</span></div>
-              <label className="relative flex items-center"><select value={symbol?.underlying_symbol || ''} onChange={e => onSymbolChange(e.target.value)} className="h-8 max-w-56 appearance-none rounded-md border border-slate-700 bg-[#0d1823] pl-3 pr-8 font-mono text-xs text-slate-200 outline-none focus:border-cyan-400/50">{symbols.map(s => <option key={s.underlying_symbol} value={s.underlying_symbol}>{getSymbolDisplayName(s.underlying_symbol)}</option>)}</select><ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-slate-400"/></label>
+        <div className="station-main grid min-h-0 flex-1 grid-cols-[minmax(150px,.8fr)_minmax(0,1.2fr)] gap-1.5 lg:grid-cols-[minmax(310px,.82fr)_minmax(0,1.35fr)]">
+          <section className="agent-arena relative flex min-h-0 items-center justify-center overflow-hidden rounded-xl border border-cyan-400/15 bg-[radial-gradient(circle,rgba(15,52,69,.34),rgba(4,9,16,.98)_69%)]" aria-label="Specialist agents orbiting the master agent">
+            <div className="orbit-grid absolute inset-0"/>
+            <div className="agent-orbit relative shrink-0">
+              <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" aria-hidden="true">
+                {Object.values(orbitPositions).map((pos, i) => <line key={i} x1="50" y1="50" x2={pos.left} y2={pos.top} className="orbit-spoke"/>)}
+                <circle cx="50" cy="50" r="35" className="orbit-ring"/>
+              </svg>
+              {agentSpecs.filter(a => a.id !== 'master').map(agent => {
+                const Icon = agent.icon; const pos = orbitPositions[agent.id]; const reading = readings[agent.id as keyof typeof readings];
+                const isAlert = reading.status === 'OUTLIER' || reading.status === 'NEAR' || reading.status === 'CROSSED' || (agent.id === 'entry' && (spikeFlag || barrierNear || proposal?.hasCrossedBarrier));
+                return <button key={agent.id} type="button" onClick={() => setSelectedAgentId(agent.id)} title={`${agent.title}: ${reading.finding}`} aria-label={`${agent.title}, ${reading.status}`} aria-pressed={selectedAgentId === agent.id} className={`agent-robot absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center rounded-full border bg-[#0a1420]/95 shadow-[0_0_18px_rgba(34,211,238,.08)] transition-all hover:scale-105 ${selectedAgentId === agent.id ? 'border-cyan-300/80 ring-2 ring-cyan-300/25' : isAlert ? 'border-rose-400/55' : 'border-slate-700 hover:border-cyan-300/50'}`} style={{ left: `${pos.left}%`, top: `${pos.top}%` }}><Icon className={`mb-0.5 h-4 w-4 ${agent.color}`}/><span className="font-mono text-[8px] font-bold tracking-wide text-slate-200">{agent.short}</span><span className={`mt-0.5 max-w-[62px] truncate font-mono text-[6px] ${isAlert ? 'text-rose-300' : 'text-slate-500'}`}>{reading.status}</span></button>;
+              })}
+              <button type="button" onClick={() => setSelectedAgentId('master')} aria-label="Master agent center" aria-pressed={selectedAgentId === 'master'} className={`master-core absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center rounded-full border bg-[#101323]/95 shadow-[0_0_26px_rgba(217,70,239,.18)] transition-all ${selectedAgentId === 'master' ? 'border-fuchsia-300/80 ring-2 ring-fuchsia-300/20' : 'border-fuchsia-400/35'}`}><BrainCircuit className="h-5 w-5 text-fuchsia-300"/><span className="mt-0.5 font-mono text-[8px] font-bold tracking-widest text-fuchsia-100">MASTER</span><span className="font-mono text-[6px] text-slate-500">MANUAL ONLY</span></button>
+              {transferPacket ? <span key={transferPacket.id} className="orbit-packet absolute z-20 h-1.5 w-1.5 rounded-full bg-cyan-200 shadow-[0_0_10px_#67e8f9]" style={{ left: `${orbitPositions[transferPacket.from]?.left ?? 50}%`, top: `${orbitPositions[transferPacket.from]?.top ?? 10}%` } as CSSProperties} title="Live specialist reply delivered to Master"/> : null}
             </div>
-            <div className="h-[190px] bg-[#080e15] sm:h-[240px]">{chart}</div>
-            <div className="grid grid-cols-4 divide-x divide-slate-800 border-t border-slate-800">
-              <MiniStat label="WINDOW UP" value={analytics.ups} icon={<ArrowUpRight className="h-3 w-3 text-emerald-400"/>}/><MiniStat label="WINDOW DOWN" value={analytics.downs} icon={<ArrowDownRight className="h-3 w-3 text-rose-400"/>}/><MiniStat label="GROWTH RATE" value={`${(growthRate * 100).toFixed(0)}%`} icon={<Sparkles className="h-3 w-3 text-amber-300"/>}/><MiniStat label="MAX TICKS" value={proposal?.maxTicks || '—'} icon={<Activity className="h-3 w-3 text-cyan-300"/>}/>
-            </div>
+            <span className="absolute bottom-1 left-2 max-w-[calc(100%-16px)] truncate font-mono text-[7px] text-slate-600">{latestEvent ? `${latestEvent.time} · ${latestEvent.agent}: ${latestEvent.message}` : 'Select a robot to inspect its live finding.'}</span>
           </section>
 
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
-            <section className="rounded-xl border border-slate-800 bg-[#0a111a] p-4">
-              <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><Cpu className="h-4 w-4 text-violet-300"/><h2 className="font-mono text-xs font-semibold tracking-widest text-slate-200">CONTRACT GEOMETRY</h2></div><span className="font-mono text-[9px] text-slate-500">LIVE QUOTE</span></div>
-              <div className="space-y-2 font-mono text-[11px]">
-                <DataRow label="Spot" value={fmt(spot,5)}/><DataRow label="Upper barrier" value={proposal?.highBarrier || '—'} tone="text-rose-300"/><DataRow label="Lower barrier" value={proposal?.lowBarrier || '—'} tone="text-emerald-300"/><DataRow label="High-side gap" value={fmt(highGap,5)}/><DataRow label="Low-side gap" value={fmt(lowGap,5)}/><DataRow label="Quoted range" value={proposal?.barrierPercentage || '—'}/>
-              </div>
-              <div className={`mt-3 rounded-lg border px-3 py-2 font-mono text-[10px] leading-relaxed ${proposal?.hasCrossedBarrier || barrierNear ? 'border-rose-400/25 bg-rose-400/[.05] text-rose-200' : spikeFlag ? 'border-orange-400/25 bg-orange-400/[.05] text-orange-200' : 'border-amber-400/15 bg-amber-400/[.04] text-amber-100/70'}`}><AlertTriangle className="mr-1.5 inline h-3 w-3 text-amber-300"/>{proposal?.hasCrossedBarrier ? 'BARRIER CROSSED · contract risk is elevated; inspect and decide manually.' : barrierNear ? 'NEAR-BARRIER ALERT · spot is within 10 pip increments of a barrier; inspect and decide manually.' : spikeFlag ? 'RECENT OUTLIER · the move is retrospective, not predictive; pause for human review.' : 'A barrier touch/cross can end the contract with the stake lost. Distance is descriptive, not a safety guarantee.'}</div>
+          <div className="station-side grid min-h-0 grid-rows-[auto_minmax(112px,1fr)_minmax(76px,.72fr)] gap-1.5">
+            <section className="signal-panel grid grid-cols-[minmax(0,1fr)_minmax(112px,.85fr)] gap-1.5 rounded-xl border border-slate-800 bg-[#0a111a] p-1.5">
+              <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-[#080e15] px-2 py-1"><div className={`grid h-8 w-8 shrink-0 place-items-center rounded-full border ${tradeSignal === 'BUY CANDIDATE' ? 'border-emerald-400/40 bg-emerald-400/10' : tradeSignal === 'CLOSE REVIEW' ? 'border-rose-400/40 bg-rose-400/10' : 'border-amber-400/30 bg-amber-400/5'}`}><span className={`h-2.5 w-2.5 rounded-full ${tradeSignal === 'BUY CANDIDATE' ? 'bg-emerald-300' : tradeSignal === 'CLOSE REVIEW' ? 'bg-rose-300' : 'bg-amber-300'} animate-pulse`}/></div><div className="min-w-0"><div className="font-mono text-[7px] uppercase tracking-[.14em] text-slate-500">LOCAL REVIEW SIGNAL · MANUAL</div><div className={`truncate font-mono text-[12px] font-black tracking-wide sm:text-sm ${signalTone}`}>{tradeSignal}</div><div className="line-clamp-1 font-mono text-[7px] leading-tight text-slate-400" title={signalReason}>{signalReason}</div></div></div>
+              <div className="grid min-w-0 grid-cols-2 gap-1"><label className="min-w-0 rounded-lg border border-slate-800 bg-[#080e15] px-1.5 py-1"><span className="block truncate font-mono text-[7px] uppercase tracking-wider text-slate-500">Growth rate · quote</span><select aria-label="Growth rate" value={growthRate} onChange={e => setGrowthRate(Number(e.target.value))} className="mt-0.5 h-6 w-full bg-transparent font-mono text-[10px] font-bold text-cyan-100 outline-none">{growthRateOptions.map(option => <option key={option.value} value={option.value} className="bg-slate-900">{(option.value * 100).toFixed(0)}%</option>)}</select></label><label className="min-w-0 rounded-lg border border-slate-800 bg-[#080e15] px-1.5 py-1"><span className="block truncate font-mono text-[7px] uppercase tracking-wider text-slate-500">Stake · USD</span><Input aria-label="Stake USD" type="number" min="0.35" step="0.01" value={stake} onChange={e => onStakeChange(e.target.value)} onKeyDown={e => { if (['e', 'E', '+', '-'].includes(e.key)) e.preventDefault(); }} className="h-6 border-0 bg-transparent p-0 font-mono text-[10px] font-bold text-slate-100 focus-visible:ring-0"/></label><div className="col-span-2 flex items-center justify-between gap-1 px-1 font-mono text-[7px] text-slate-500"><span>MAX PAYOUT</span><span className="text-slate-200">{proposal ? `${fmt(proposal.maxPayout, 2)} USD` : '—'}</span></div></div>
+              <div className="col-span-2 grid grid-cols-2 gap-1"><Button disabled={!connected || !proposal || buying || !authenticated || Boolean(activePosition)} onClick={onBuy} className="h-7 border border-emerald-300/25 bg-emerald-500/15 px-2 font-mono text-[9px] font-bold tracking-wider text-emerald-100 hover:bg-emerald-500/25">{buying ? 'BUYING…' : 'REVIEW & BUY'}</Button>{activePosition ? <Button disabled={!connected || closing || !activePosition.is_valid_to_sell} onClick={closePosition} variant="outline" className={`h-7 border px-2 font-mono text-[9px] font-bold tracking-wider ${tradeSignal === 'CLOSE REVIEW' ? 'border-rose-300/50 bg-rose-500/15 text-rose-100' : 'border-slate-700 text-slate-200'}`}>{closing ? 'CLOSING…' : 'REVIEW & CLOSE'}</Button> : <div className="flex items-center justify-center rounded border border-slate-800 bg-[#080e15] font-mono text-[7px] text-slate-600">NO OPEN CONTRACT</div>}</div>
             </section>
-            <section className="rounded-xl border border-slate-800 bg-[#0a111a] p-4">
-              <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><Activity className="h-4 w-4 text-orange-300"/><h2 className="font-mono text-xs font-semibold tracking-widest text-slate-200">TICK LAB / ANOMALIES</h2></div><span className="font-mono text-[9px] text-slate-500">LAST 100 TICKS</span></div>
-              <div className="flex h-12 items-end gap-1">{analytics.freq.map((n,i)=><div key={i} className="group relative flex-1 rounded-t bg-cyan-400/40" style={{height:`${Math.max(4,n/Math.max(1,...analytics.freq)*100)}%`}} title={`${i}: ${n}`}/>)}</div>
-              <div className="mt-1 flex justify-between font-mono text-[8px] text-slate-500">{analytics.freq.map((_,i)=><span key={i}>{i}</span>)}</div>
-              <div className="mt-3 grid grid-cols-2 gap-2"><TinyBox label="UP / DOWN" value={`${analytics.ups} / ${analytics.downs}`}/><TinyBox label="MOVE RATIO" value={analytics.spikeRatio === null ? '—' : `${fmt(analytics.spikeRatio,1)}×`}/></div>
-              <div className={`mt-3 rounded-lg border px-3 py-2 font-mono text-[10px] ${spikeFlag ? 'border-orange-400/25 bg-orange-400/[.05] text-orange-200' : 'border-slate-800 bg-slate-900/50 text-slate-400'}`}>{analytics.data.length < 30 ? 'Collecting ticks; no anomaly verdict until the sample is adequate.' : spikeFlag ? 'RETROSPECTIVE OUTLIER FLAG · pause for human review; not predictive.' : 'No outlier above the 3× recent-average threshold in this window.'}</div>
+
+            <section className="market-panel min-h-0 overflow-hidden rounded-xl border border-slate-800 bg-[#0a111a]">
+              <div className="flex h-6 items-center justify-between gap-1 border-b border-slate-800 px-2"><div className="flex min-w-0 items-center gap-1"><CircleDot className="h-3 w-3 shrink-0 text-cyan-300"/><span className="truncate font-mono text-[8px] font-bold tracking-widest text-slate-200">LIVE DERIV CHART</span><span className="hidden rounded border border-slate-700 px-1 font-mono text-[6px] text-slate-500 sm:inline">ACCUMULATOR</span></div><label className="relative flex items-center"><select aria-label="Active market" value={symbol?.underlying_symbol || ''} onChange={e => onSymbolChange(e.target.value)} className="h-5 max-w-[124px] appearance-none rounded border border-slate-700 bg-[#0d1823] pl-1.5 pr-5 font-mono text-[8px] text-slate-200 outline-none focus:border-cyan-400/50">{symbols.map(s => <option key={s.underlying_symbol} value={s.underlying_symbol}>{getSymbolDisplayName(s.underlying_symbol)}</option>)}</select><ChevronDown className="pointer-events-none absolute right-1 h-3 w-3 text-slate-400"/></label></div>
+              <div className="station-chart h-[calc(100%-48px)] min-h-[72px] bg-[#080e15]">{chart}</div>
+              <div className="grid h-[22px] grid-cols-4 divide-x divide-slate-800 border-t border-slate-800"><MiniStat label="UP" value={analytics.ups} icon={<ArrowUpRight className="h-2.5 w-2.5 text-emerald-400"/>}/><MiniStat label="DOWN" value={analytics.downs} icon={<ArrowDownRight className="h-2.5 w-2.5 text-rose-400"/>}/><MiniStat label="MACD" value={analytics.macd === null ? '—' : analytics.macd > (analytics.macdSignal ?? 0) ? 'ABOVE' : 'BELOW'} icon={<Waves className="h-2.5 w-2.5 text-violet-300"/>}/><MiniStat label="RANGE" value={proposal?.barrierPercentage || '—'} icon={<Gauge className="h-2.5 w-2.5 text-amber-300"/>}/></div>
+            </section>
+
+            <section className="agent-detail min-h-0 overflow-hidden rounded-xl border border-cyan-400/15 bg-[#08111b] p-1.5">
+              <div className="flex h-5 items-center justify-between gap-1"><div className="flex min-w-0 items-center gap-1"><Sparkles className="h-3 w-3 shrink-0 text-cyan-300"/><span className="truncate font-mono text-[8px] font-bold tracking-widest text-slate-100">{selectedAgent.title.toUpperCase()}</span><span className="font-mono text-[7px] text-slate-500">{readings[selectedAgent.id as keyof typeof readings].status}</span></div><span className="max-w-[36%] truncate font-mono text-[7px] text-slate-600">{selectedModel ? `${selectedModel.provider} / ${selectedModel.model}` : 'LOCAL CHECKS'}</span></div>
+              <p className="line-clamp-1 font-mono text-[7px] text-slate-500" title={selectedAgent.task}>{selectedAgent.task}</p>
+              <div className="flex min-h-0 items-start justify-between gap-2"><div className="min-w-0 flex-1"><p className="line-clamp-2 font-mono text-[8px] leading-tight text-slate-300">{analysisResults[selectedAgent.id] || readings[selectedAgent.id as keyof typeof readings].finding}</p>{analysisErrors[selectedAgent.id] ? <p className="line-clamp-1 font-mono text-[7px] text-rose-300" title={analysisErrors[selectedAgent.id]}>{analysisErrors[selectedAgent.id]}</p> : null}</div><div className="flex shrink-0 items-center gap-1"><select aria-label={`${selectedAgent.title} model assignment`} value={assignments[selectedAgent.id] || ''} onChange={e => assign(selectedAgent.id, e.target.value)} className="h-6 max-w-[92px] truncate rounded border border-slate-700 bg-[#0d1823] px-1 font-mono text-[7px] text-slate-300"><option value="">Local</option>{models.map((m, i) => <option key={`${m.provider}-${m.model}-${i}`} value={`${m.provider} / ${m.model}`}>{m.provider} · {m.model}</option>)}</select><Button size="sm" disabled={!selectedModelSupported || anyAnalysisBusy || aiCooldown} onClick={runAgentAnalysis} className="h-6 px-1.5 font-mono text-[7px] text-cyan-100">{analysisBusy[selectedAgent.id] ? '…' : aiCooldown || anyAnalysisBusy ? 'WAIT' : 'RUN AI'}</Button></div></div>
             </section>
           </div>
         </div>
 
-        <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(280px,.75fr)]">
-          <section className="relative overflow-hidden rounded-xl border border-cyan-400/15 bg-[#08111b] p-4"><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><div className="flex h-7 w-7 items-center justify-center rounded-full border border-cyan-400/25 bg-cyan-400/10"><BrainCircuit className="h-3.5 w-3.5 text-cyan-300"/></div><h2 className="font-mono text-xs font-bold tracking-[.16em] text-slate-100">INTER-AGENT TELEMETRY</h2></div><span className="font-mono text-[9px] text-slate-500">SPECIALIST REPORTS FLOW TO MASTER AFTER A LIVE MODEL REPLY</span></div>
-            <div className="relative grid grid-cols-[repeat(7,minmax(28px,1fr))] items-center gap-2 overflow-hidden rounded-lg border border-slate-800 bg-[#070d13] px-3 py-3">{agentSpecs.map((a,i)=>{const Icon=a.icon;return <div className="relative flex flex-col items-center gap-1.5" key={a.id}><div className={`telemetry-node grid h-8 w-8 place-items-center rounded-full border border-slate-700 bg-slate-900 ${a.color}`} style={{animationDelay:`${i*170}ms`}}><Icon className="h-3.5 w-3.5"/></div><span className="max-w-full truncate font-mono text-[7px] text-slate-500">{a.title.split(' ')[0]}</span>{i<agentSpecs.length-1&&<span className="telemetry-link absolute left-[calc(100%+2px)] top-4 h-px w-[calc(100%-2px)] bg-cyan-400/15"/>}</div>})}{transferPacket ? <div key={transferPacket.id} className="telemetry-packet absolute top-[26px] h-1.5 w-1.5 rounded-full bg-cyan-300 shadow-[0_0_10px_#67e8f9]" style={{left:`${4 + Math.max(0,agentSpecs.findIndex(a=>a.id===transferPacket.from))*15}%`}} title="Live model reply routed to Master desk"/> : null}</div>
-            <div className="mt-2 max-h-32 space-y-1 overflow-y-auto pr-1">{events.length ? events.map(e=><div key={e.id} className="flex gap-2 border-b border-slate-900 py-1 font-mono text-[9px]"><span className="shrink-0 text-slate-600">{e.time}</span><span className="shrink-0 text-cyan-300">{e.agent}</span><span className="text-slate-400">{e.message}</span></div>) : <p className="py-2 font-mono text-[10px] text-slate-600">Waiting for the first market update…</p>}</div>
-          </section>
-          <section className="rounded-xl border border-slate-800 bg-[#0a111a] p-4"><div className="mb-3 flex items-center gap-2"><LockKeyhole className="h-4 w-4 text-amber-300"/><h2 className="font-mono text-xs font-bold tracking-[.15em] text-slate-200">MANUAL EXECUTION CONSOLE</h2></div>
-            <div className="mb-3 rounded-lg border border-rose-400/20 bg-rose-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-rose-200/80">AGENTS CANNOT BUY, SELL OR CLOSE. Review the live quote and risk yourself. An Accumulator can lose the full stake at a barrier.</div>
-            <label className="mb-3 block"><span className="mb-1 block font-mono text-[9px] uppercase tracking-widest text-slate-500">Stake · USD</span><Input type="number" min="0.35" step="0.01" value={stake} onChange={e=>onStakeChange(e.target.value)} onKeyDown={e=>{if(['e','E','+','-'].includes(e.key))e.preventDefault();}} className="h-10 border-slate-700 bg-[#080e15] font-mono text-slate-100"/></label>
-            <div className="mb-3 grid grid-cols-2 gap-2"><TinyBox label="GROWTH RATE · QUOTED" value={`${(growthRate*100).toFixed(0)}%`}/><TinyBox label="MAX PAYOUT · QUOTE" value={proposal ? `${fmt(proposal.maxPayout,2)} USD` : '—'}/></div>
-            {!authenticated ? <p className="mb-2 font-mono text-[9px] text-amber-200/70">Sign in to Deriv before manual trade actions.</p> : null}
-            {!activePosition ? <Button disabled={!connected||!proposal||buying||!authenticated} onClick={onBuy} className="h-10 w-full border border-emerald-300/25 bg-emerald-500/15 font-mono text-xs tracking-widest text-emerald-200 hover:bg-emerald-500/25">{buying?'SUBMITTING…':'REVIEW & BUY MANUALLY'}</Button> : <Button disabled={!connected||closing||!activePosition.is_valid_to_sell} onClick={closePosition} variant="outline" className="h-10 w-full border-rose-300/25 bg-rose-500/10 font-mono text-xs tracking-widest text-rose-200 hover:bg-rose-500/20">{closing?'CLOSING…':'REVIEW & CLOSE MANUALLY'}</Button>}
-            <p className="mt-2 font-mono text-[8px] text-slate-600">No unattended execution · no autonomous growth adjustment · no safety guarantee</p>
-          </section>
-        </div>
-
-        {error ? <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3 font-mono text-xs text-rose-200">{error}</div> : null}
-        {loading ? <div className="font-mono text-[10px] text-slate-500">Initializing Deriv market stream…</div> : null}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-2 font-mono text-[8px] uppercase tracking-widest text-slate-600"><span>MACX · ANALYSIS WORKSTATION · {marketName}</span><span>Indicators are descriptive · no prediction or outcome is guaranteed</span></div>
+        <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">Signals are manual review only · no outcome guaranteed</span></footer>
       </div>
 
-      {settingsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" onMouseDown={e=>{if(e.target===e.currentTarget)setSettingsOpen(false)}}>
-        <section role="dialog" aria-modal="true" aria-labelledby="model-settings-title" className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-cyan-300/20 bg-[#0a111a] p-5 shadow-[0_0_70px_rgba(34,211,238,.08)]">
-          <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-cyan-300"/><h2 id="model-settings-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">MODEL ROUTING / KEYS</h2></div><p className="mt-1 font-mono text-[10px] text-slate-500">Add a provider model, then assign it per specialist.</p></div><Button size="icon" variant="ghost" onClick={()=>setSettingsOpen(false)} aria-label="Close settings" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
-          <div className="mt-4 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-3 font-mono text-[10px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1.5 inline h-3 w-3"/>Keys stay in this tab's sessionStorage and are sent to this app's same-origin proxy only when you click Run AI Analysis. The proxy forwards them to the selected provider and does not persist them. Browser scripts and your hosting infrastructure can handle request data; use restricted provider keys. Each explicit call may use quota or incur provider charges. Live external calls are currently supported for Groq and Google Gemini.</div>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1 block font-mono text-[9px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e=>setProvider(e.target.value)} className="h-10 w-full rounded-md border border-slate-700 bg-[#080e15] px-3 font-mono text-xs text-slate-200">{providers.map(p=><option key={p}>{p}</option>)}</select></label><label className="block"><span className="mb-1 block font-mono text-[9px] uppercase tracking-widest text-slate-500">Model ID</span><Input value={modelName} onChange={e=>setModelName(e.target.value)} placeholder={provider==='Groq'?'e.g. llama-3.3-70b-versatile':'e.g. gemini-2.5-flash'} className="h-10 border-slate-700 bg-[#080e15] font-mono text-xs text-slate-100"/></label><label className="block sm:col-span-2"><span className="mb-1 block font-mono text-[9px] uppercase tracking-widest text-slate-500">API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder="Paste provider API key" className="h-10 border-slate-700 bg-[#080e15] font-mono text-xs text-slate-100"/></label></div>
-          <div className="mt-3 flex justify-end"><Button disabled={!modelName.trim()||!apiKey.trim()} onClick={addModel} className="bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30"><Check className="mr-2 h-4 w-4"/>Add model</Button></div>
-          <div className="mt-5 border-t border-slate-800 pt-4"><div className="mb-2 font-mono text-[10px] uppercase tracking-widest text-slate-400">Saved in this tab</div>{models.length===0?<p className="font-mono text-[10px] text-slate-600">No providers added.</p>:<div className="space-y-2">{models.map((m,i)=><div key={`${m.provider}-${m.model}-${i}`} className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#080e15] px-3 py-2"><div className="min-w-0"><div className="truncate text-xs text-slate-200">{m.provider} · {m.model}</div><div className="font-mono text-[9px] text-slate-600">KEY {m.key.slice(0,3)}••••••••</div></div><Button variant="ghost" size="sm" onClick={()=>saveModels(models.filter((_,j)=>j!==i))} className="text-rose-300 hover:bg-rose-500/10">Remove</Button></div>)}</div>}</div>
-          <div className="mt-4 rounded-lg border border-slate-800 bg-[#080e15] p-3"><div className="mb-2 font-mono text-[9px] uppercase tracking-widest text-slate-500">Agent task instructions</div><div className="grid gap-2 sm:grid-cols-2">{agentSpecs.map(a=><div key={a.id} className="text-[10px]"><span className="text-cyan-200">{a.title}</span><p className="mt-0.5 leading-relaxed text-slate-500">{a.task}</p></div>)}</div></div>
-          <div className="mt-4 flex justify-end"><Button variant="outline" onClick={()=>setSettingsOpen(false)} className="border-slate-700 text-slate-300">Done</Button></div>
+      {settingsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false); }}>
+        <section role="dialog" aria-modal="true" aria-labelledby="model-settings-title" className="max-h-[94dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-300/20 bg-[#0a111a] p-4 shadow-[0_0_70px_rgba(34,211,238,.08)]">
+          <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-cyan-300"/><h2 id="model-settings-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">MODEL CATALOG / ROUTING</h2></div><p className="mt-1 font-mono text-[9px] text-slate-500">Load current choices, save a model, then assign it to a robot.</p></div><Button size="icon" variant="ghost" onClick={() => setSettingsOpen(false)} aria-label="Close settings" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
+          <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
+          <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>
+          <div className="mt-2 flex flex-wrap items-center gap-2"><Button disabled={!apiKey.trim() || catalogBusy} onClick={loadCatalog} variant="outline" className="h-7 border-slate-700 px-2 font-mono text-[9px] text-slate-200">{catalogBusy ? 'LOADING…' : 'LOAD MODEL CATALOG'}</Button><span className="font-mono text-[8px] text-slate-500">Groq: open-weight · OpenRouter: free text models · Gemini: available text models</span></div>
+          {catalogError ? <p className="mt-2 font-mono text-[9px] text-rose-300">{catalogError}</p> : null}
+          <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Model list · {catalog.length}</span><select value={selectedCatalogId} onChange={e => setSelectedCatalogId(e.target.value)} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[9px] text-slate-200"><option value="">Choose model…</option>{catalog.map(model => <option key={model.id} value={model.id}>{model.name} · {model.id}{model.free ? ' · FREE*' : ''}</option>)}<option value="__custom">Enter a custom model ID…</option></select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Custom ID</span><Input disabled={selectedCatalogId !== '__custom'} value={customModelId} onChange={e => setCustomModelId(e.target.value)} placeholder="Optional custom model slug" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[9px] text-slate-100 disabled:opacity-40"/></label><div className="flex items-end"><Button disabled={!modelToSave || !apiKey.trim()} onClick={addModel} className="h-8 bg-cyan-500/20 px-2 text-[9px] text-cyan-100 hover:bg-cyan-500/30"><Check className="mr-1 h-3.5 w-3.5"/>ADD</Button></div></div>
+          {models.length ? <div className="mt-3 max-h-24 overflow-y-auto border-t border-slate-800 pt-2"><div className="mb-1 font-mono text-[8px] uppercase tracking-widest text-slate-500">Saved this tab</div>{models.map((m, i) => <div key={`${m.provider}-${m.model}-${i}`} className="flex items-center justify-between gap-2 border-b border-slate-900 py-1"><span className="truncate font-mono text-[9px] text-slate-300">{m.provider} · {m.model}</span><Button variant="ghost" size="sm" onClick={() => saveModels(models.filter((_, j) => j !== i))} className="h-5 px-1 text-[8px] text-rose-300">Remove</Button></div>)}</div> : null}
+          <div className="mt-3 flex justify-end"><Button variant="outline" onClick={() => setSettingsOpen(false)} className="h-7 border-slate-700 px-3 text-[9px] text-slate-300">DONE</Button></div>
         </section>
       </div>}
     </div>
   );
 }
 
-function Metric({ label, value, suffix, tone }: { label: string; value: string; suffix: string; tone: string }) {
-  const colors: Record<string,string> = { cyan:'text-cyan-200', white:'text-slate-100', violet:'text-violet-200', blue:'text-blue-200', red:'text-rose-300', amber:'text-amber-200', green:'text-emerald-200' };
-  return <div className="min-w-0 rounded-lg border border-slate-800 bg-[#0a111a] px-3 py-2.5"><div className="truncate font-mono text-[8px] tracking-widest text-slate-500">{label}</div><div className={`mt-1 truncate font-mono text-sm font-bold ${colors[tone]||colors.white}`}>{value}</div><div className="truncate font-mono text-[8px] text-slate-600">{suffix}</div></div>;
+function Metric({ label, value, suffix, tone, className = '' }: { label: string; value: string; suffix: string; tone: string; className?: string }) {
+  const colors: Record<string, string> = { cyan: 'text-cyan-200', white: 'text-slate-100', violet: 'text-violet-200', blue: 'text-blue-200', red: 'text-rose-300', amber: 'text-amber-200', green: 'text-emerald-200' };
+  return <div className={`min-w-0 rounded-md border border-slate-800 bg-[#0a111a] px-1.5 py-1 ${className}`}><div className="truncate font-mono text-[6px] tracking-wider text-slate-500">{label}</div><div className={`truncate font-mono text-[10px] font-bold leading-tight ${colors[tone] || colors.white}`}>{value}</div><div className="truncate font-mono text-[6px] text-slate-600">{suffix}</div></div>;
 }
-function MiniStat({label,value,icon}:{label:string;value:string|number;icon:ReactNode}){return <div className="flex items-center justify-between gap-1 px-3 py-2"><span className="flex items-center gap-1 font-mono text-[8px] text-slate-500">{icon}{label}</span><span className="font-mono text-[10px] text-slate-200">{value}</span></div>}
-function DataRow({label,value,tone='text-slate-200'}:{label:string;value:string;tone?:string}){return <div className="flex justify-between gap-3 border-b border-slate-800/60 pb-1"><span className="text-slate-500">{label}</span><span className={tone}>{value}</span></div>}
-function TinyBox({label,value}:{label:string;value:string|number}){return <div className="rounded-md border border-slate-800 bg-[#080e15] px-2.5 py-2"><div className="font-mono text-[8px] text-slate-600">{label}</div><div className="mt-0.5 truncate font-mono text-[11px] text-slate-200">{value}</div></div>}
+function MiniStat({ label, value, icon }: { label: string; value: string | number; icon: ReactNode }) {
+  return <div className="flex min-w-0 items-center justify-center gap-0.5 px-1"><span className="flex items-center gap-0.5 font-mono text-[6px] text-slate-500">{icon}{label}</span><span className="truncate font-mono text-[7px] text-slate-200">{value}</span></div>;
+}

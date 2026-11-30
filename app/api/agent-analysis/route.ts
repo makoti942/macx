@@ -31,7 +31,7 @@ export async function POST(request: Request) {
   } catch {
     return errorJson('Invalid JSON request.', 400);
   }
-  if (!body || typeof body !== 'object') return errorJson('Invalid request.', 400);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return errorJson('Invalid request.', 400);
 
   const input = body as Record<string, unknown>;
   const provider = input.provider;
@@ -39,10 +39,10 @@ export async function POST(request: Request) {
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   const task = typeof input.task === 'string' ? input.task.trim() : '';
   const context = typeof input.context === 'string' ? input.context : '';
-  if (provider !== 'Groq' && provider !== 'Google Gemini') {
-    return errorJson('Choose Groq or Google Gemini.', 400);
+  if (provider !== 'Groq' && provider !== 'Google Gemini' && provider !== 'OpenRouter') {
+    return errorJson('Choose Groq, Google Gemini, or OpenRouter.', 400);
   }
-  if (!model || model.length > 128 || !/^[A-Za-z0-9._/-]+$/.test(model)) return errorJson('Enter a valid provider model ID.', 400);
+  if (!model || model.length > 128 || !/^[A-Za-z0-9._:/-]+$/.test(model)) return errorJson('Enter a valid provider model ID.', 400);
   if (!apiKey || apiKey.length > 512) return errorJson('A valid provider API key is required.', 400);
   if (!task || task.length > 2_000 || context.length > 7_000) return errorJson('Analysis input is invalid or too large.', 400);
 
@@ -62,8 +62,11 @@ export async function POST(request: Request) {
   const timeout = setTimeout(() => controller.abort(), 15_000);
   try {
     let upstream: Response;
-    if (provider === 'Groq') {
-      upstream = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    if (provider === 'Groq' || provider === 'OpenRouter') {
+      const endpoint = provider === 'Groq'
+        ? 'https://api.groq.com/openai/v1/chat/completions'
+        : 'https://openrouter.ai/api/v1/chat/completions';
+      upstream = await fetch(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -108,7 +111,7 @@ export async function POST(request: Request) {
     }
 
     let text = '';
-    if (provider === 'Groq') {
+    if (provider === 'Groq' || provider === 'OpenRouter') {
       const choices = data?.choices as Array<{ message?: { content?: unknown } }> | undefined;
       const content = choices?.[0]?.message?.content;
       if (typeof content === 'string') text = content;
