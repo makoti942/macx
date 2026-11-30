@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   WAIT_DECISION,
   buildAgentPrompt,
@@ -14,7 +14,7 @@ import {
   type SwarmSnapshot,
 } from '@/lib/agent-swarm';
 
-/** An actionable signal must agree for at least this long before execution. */
+/** An actionable entry signal must agree for at least this long before execution. */
 export const SIGNAL_STABLE_MS = 5_000;
 /** Once confirmed, keep it locked long enough for the client to act and settle. */
 export const SIGNAL_LOCK_MS = 8_000;
@@ -63,7 +63,7 @@ interface UseAgentSwarmReturn {
   findings: AgentFinding[];
   /** Live, unconfirmed consensus recalculated on every tick. */
   candidate: SwarmDecision;
-  /** Stable signal released to the execution state machine. */
+  /** Stable entry signal, or immediately released CLOSE signal. */
   decision: SwarmDecision;
   /** How long the current candidate action has agreed, capped at SIGNAL_STABLE_MS. */
   stableForMs: number;
@@ -101,7 +101,7 @@ export function useAgentSwarm({
   const [lastAiAt, setLastAiAt] = useState<number | null>(null);
   const [modelEpoch, setModelEpoch] = useState(0);
 
-  /** Recent actions with timestamps. A signal must dominate this window to confirm. */
+  /** Recent actions with timestamps. Entry signals must dominate this window. */
   const historyRef = useRef<ActionSample[]>([]);
   const confirmedRef = useRef<SwarmDecision>(WAIT_DECISION);
   const confirmedUntilRef = useRef(0);
@@ -157,10 +157,11 @@ export function useAgentSwarm({
 
   const rawDecision = useMemo(() => synthesizeDecision(findings, snapshot), [findings, snapshot]);
 
-  // Confirmation gate. Tick data is noisy, so requiring the raw action to be
-  // byte-identical for 5 seconds meant one flickering tick reset the timer and
-  // no signal was ever released. Instead, an action must DOMINATE the last 5
-  // seconds (>=75% of samples) and be the current action before it confirms.
+  // Entry decisions need the anti-noise confirmation window. Exits do not:
+  // waiting five seconds can give a fast accumulator spike time to reach its
+  // barrier. A CLOSE produced by the shared consensus is therefore published
+  // immediately while a position is open; the execution layer still waits for
+  // Deriv's `is_valid_to_sell` flag before sending the broker sell request.
   useEffect(() => {
     if (!enabled) {
       historyRef.current = [];
@@ -169,6 +170,16 @@ export function useAgentSwarm({
       setCandidate(WAIT_DECISION);
       setDecision(WAIT_DECISION);
       setStableForMs(0);
+      return;
+    }
+
+    setCandidate(rawDecision);
+    if (snapshot.hasPosition && rawDecision.action === 'CLOSE') {
+      historyRef.current = [];
+      confirmedRef.current = rawDecision;
+      confirmedUntilRef.current = now + SIGNAL_LOCK_MS;
+      setDecision(rawDecision);
+      setStableForMs(SIGNAL_STABLE_MS);
       return;
     }
 
@@ -187,7 +198,6 @@ export function useAgentSwarm({
     const firstAt = history.find(sample => sample.action === dominant)?.at ?? now;
     const elapsed = Math.min(now - firstAt, SIGNAL_STABLE_MS);
 
-    setCandidate(rawDecision);
     setStableForMs(elapsed);
 
     const stable = history.length >= 8 && share >= 0.75 && elapsed >= SIGNAL_STABLE_MS - 500 && rawDecision.action === dominant;
@@ -196,7 +206,7 @@ export function useAgentSwarm({
       confirmedUntilRef.current = now + SIGNAL_LOCK_MS;
       setDecision(rawDecision);
     }
-  }, [enabled, rawDecision, now]);
+  }, [enabled, rawDecision, now, snapshot.hasPosition]);
 
   const releaseDecision = useCallback(() => {
     confirmedRef.current = WAIT_DECISION;
