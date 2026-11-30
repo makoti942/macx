@@ -121,6 +121,50 @@ function nearestRate(value: number, options: number[]): number | undefined {
   return options.reduce((best, option) => Math.abs(option - value) < Math.abs(best - value) ? option : best, options[0]);
 }
 
+interface ScalpSignal {
+  action: 'BUY' | 'CLOSE' | 'WAIT';
+  confidence: number;
+  reason: string;
+}
+
+/** Short-horizon trigger built from the rolling last-50-tick window. */
+function scalpPulse(snapshot: SwarmSnapshot): ScalpSignal {
+  const prices = snapshot.latestPrices.filter(finite);
+  if (prices.length < 20) {
+    return { action: 'WAIT', confidence: 40, reason: `Scalp window warming up (${prices.length}/50 ticks).` };
+  }
+  const last = prices[prices.length - 1];
+  const reference = prices.slice(-11, -1); // 10 ticks before the newest one
+  const low = Math.min(...reference);
+  const high = Math.max(...reference);
+  const mean = reference.reduce((sum, price) => sum + price, 0) / reference.length;
+  const volPercent = finite(snapshot.realizedVolatilityPercent) ? Math.abs(snapshot.realizedVolatilityPercent as number) : 0;
+  const band = Math.max((volPercent / 100) * Math.abs(last) * 1.5, Math.abs(last) * 1e-6);
+  const move3 = last - prices[Math.max(0, prices.length - 4)];
+  const upBias = snapshot.ups >= snapshot.downs;
+  const detail = `last ${last.toFixed(5)} vs 10-tick ${low.toFixed(5)}–${high.toFixed(5)} (mean ${mean.toFixed(5)}) · 3-tick move ${move3.toFixed(5)} · band ${band.toFixed(5)}`;
+
+  if (last > high + band * 0.2 && upBias) {
+    return { action: 'BUY', confidence: 78, reason: `Scalp breakout above the 10-tick range. ${detail}` };
+  }
+  if (last < low - band * 0.2 && !upBias) {
+    return { action: 'CLOSE', confidence: 78, reason: `Scalp breakdown below the 10-tick range. ${detail}` };
+  }
+  if (move3 > band * 0.75 && upBias) {
+    return { action: 'BUY', confidence: 64, reason: `Short upward pulse inside the 50-tick window. ${detail}` };
+  }
+  if (move3 < -band * 0.75 && !upBias) {
+    return { action: 'CLOSE', confidence: 64, reason: `Short downward pulse inside the 50-tick window. ${detail}` };
+  }
+  return { action: 'WAIT', confidence: 45, reason: `No scalp trigger yet. ${detail}` };
+}
+
+function mapScalpAction(action: ScalpSignal['action'], hasPosition: boolean): SwarmAction {
+  if (action === 'BUY' && hasPosition) return 'HOLD';
+  if (action === 'CLOSE' && !hasPosition) return 'WAIT';
+  return action;
+}
+
 function momentumChecks(snapshot: SwarmSnapshot) {
   return [
     finite(snapshot.macd) && finite(snapshot.macdSignal) && snapshot.macd > snapshot.macdSignal,
@@ -141,6 +185,7 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
   const totalTicks = snapshot.ups + snapshot.downs;
   const upRatio = totalTicks ? snapshot.ups / totalTicks : 0.5;
   const risk = spike || snapshot.barrierCrossed || snapshot.barrierNear;
+  const scalp = scalpPulse(snapshot);
 
   return [
     {
@@ -177,9 +222,9 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
     {
       agent: 'ticks',
       source: 'local',
-      action: snapshot.sampleTicks < 30 ? 'WAIT' : upRatio >= 0.58 ? (snapshot.hasPosition ? 'HOLD' : 'BUY') : upRatio <= 0.42 ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : 'HOLD',
-      confidence: snapshot.sampleTicks < 30 ? 40 : 50 + Math.round(Math.abs(upRatio - 0.5) * 70),
-      reason: `${snapshot.sampleTicks} observed ticks · ${snapshot.ups} up / ${snapshot.downs} down in the recent direction window. Direction count is weak evidence on its own.`,
+      action: snapshot.sampleTicks < 30 ? 'WAIT' : mapScalpAction(scalp.action, snapshot.hasPosition),
+      confidence: snapshot.sampleTicks < 30 ? 40 : scalp.confidence,
+      reason: `${snapshot.sampleTicks} observed ticks · ${snapshot.ups} up / ${snapshot.downs} down (${Math.round(upRatio * 100)}% up). ${scalp.reason}`,
       updatedAt: now,
     },
     {
@@ -199,13 +244,11 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
     {
       agent: 'entry',
       source: 'local',
-      action: risk ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : warm && aligned >= 4 ? (snapshot.hasPosition ? 'HOLD' : 'BUY') : 'WAIT',
-      confidence: risk ? 82 : warm && aligned >= 4 ? 76 : 50,
+      action: risk ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : mapScalpAction(scalp.action, snapshot.hasPosition),
+      confidence: risk ? 82 : scalp.confidence,
       reason: risk
         ? 'Risk gate is open: outlier or barrier proximity blocks a fresh entry and favours reviewing an exit.'
-        : warm && aligned >= 4
-          ? 'Checklist passes: warmed indicators, no outlier, and barrier room.'
-          : 'Checklist is incomplete; no fresh entry is justified.',
+        : `${scalp.reason} Risk gate clear; the 5-second confirmation still applies.`,
       updatedAt: now,
     },
   ];
@@ -223,31 +266,38 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
     };
   }
 
-  const weights = active.map(finding => finding.source === 'model' ? 1.35 : 1);
-  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0) || 1;
+  // HOLD means "no opinion", not a vote against a trade. Excluding neutral
+  // agents lets a fast scalp trigger reach consensus instead of being buried
+  // by risk monitors that are simply quiet on a calm market.
+  const directional = active.filter(finding => finding.action !== 'HOLD');
+  const directionalWeights = directional.map(finding => finding.source === 'model' ? 1.35 : 1);
+  const directionalWeight = directionalWeights.reduce((sum, weight) => sum + weight, 0) || 1;
   const share = (action: SwarmAction) =>
-    active.reduce((sum, finding, index) => sum + weights[index] * (clamp(finding.confidence, 0, 100) / 100) * (finding.action === action ? 1 : 0), 0) / totalWeight;
+    directional.reduce((sum, finding, index) =>
+      sum + directionalWeights[index] * (clamp(finding.confidence, 0, 100) / 100) * (finding.action === action ? 1 : 0), 0
+    ) / directionalWeight;
+  const hasConsensus = directional.length >= 2;
 
   const votes: Partial<Record<SwarmAgentId, SwarmAction>> = {};
   active.forEach(finding => { votes[finding.agent] = finding.action; });
 
   let action: SwarmAction = snapshot.hasPosition ? 'HOLD' : 'WAIT';
-  let confidence = Math.round(share(action) * 100);
+  let confidence = hasConsensus ? Math.round(share(action) * 100) : 0;
 
   if (snapshot.hasPosition) {
-    if (share('CLOSE') >= 0.4 && share('CLOSE') >= share('HOLD')) {
+    if (hasConsensus && share('CLOSE') >= 0.4 && share('CLOSE') >= share('WAIT')) {
       action = 'CLOSE';
       confidence = Math.round(share('CLOSE') * 100);
     }
-  } else if (share('BUY') >= 0.4 && share('BUY') > share('WAIT')) {
+  } else if (hasConsensus && share('BUY') >= 0.4 && share('BUY') > share('WAIT')) {
     action = 'BUY';
     confidence = Math.round(share('BUY') * 100);
   }
 
-  // A high-conviction barrier/entry warning is a risk veto, not just another vote.
+  // A high-conviction barrier/entry/volatility warning is a veto, not just another vote.
   const riskFinding = active.find(finding =>
-    (finding.agent === 'barrier' || finding.agent === 'entry' || finding.agent === 'spike') &&
-    finding.confidence >= 80 &&
+    (finding.agent === 'barrier' || finding.agent === 'entry' || finding.agent === 'spike' || finding.agent === 'volatility') &&
+    finding.confidence >= 70 &&
     (finding.action === 'WAIT' || finding.action === 'CLOSE'));
   if (riskFinding) {
     action = snapshot.hasPosition ? 'CLOSE' : 'WAIT';
