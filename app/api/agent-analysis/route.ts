@@ -39,6 +39,7 @@ export async function POST(request: Request) {
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   const task = typeof input.task === 'string' ? input.task.trim() : '';
   const context = typeof input.context === 'string' ? input.context : '';
+  const wantsJson = input.json === true;
   if (provider !== 'Groq' && provider !== 'Google Gemini' && provider !== 'OpenRouter') {
     return errorJson('Choose Groq, Google Gemini, or OpenRouter.', 400);
   }
@@ -51,12 +52,19 @@ export async function POST(request: Request) {
     'Analyze only the observations and calculations provided. Do not invent missing live data.',
     'State uncertainty and data limitations. Do not claim any entry is safe or predict a guaranteed outcome.',
     'This response is analysis only. It must never request, trigger, or authorize a broker order.',
-    'Keep the response concise: 2 to 4 sentences.',
+    wantsJson
+      ? 'Your response is consumed by a validator: return ONLY the JSON object specified below, with no markdown, no code fences, and no prose outside it.'
+      : 'Keep the response concise: 2 to 4 sentences.',
     '',
     `Specialist task: ${task}`,
     '',
     `Current observed data: ${context}`,
   ].join('\n');
+
+  const systemMessage = wantsJson
+    ? 'You are a cautious market-data analyst. Return only valid JSON matching the requested schema. Never promise outcomes or direct trades.'
+    : 'You are a cautious descriptive market-data analyst. Never promise outcomes or direct trades.';
+  const maxTokens = wantsJson ? 320 : 220;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
@@ -75,11 +83,11 @@ export async function POST(request: Request) {
         body: JSON.stringify({
           model,
           messages: [
-            { role: 'system', content: 'You are a cautious descriptive market-data analyst. Never promise outcomes or direct trades.' },
+            { role: 'system', content: systemMessage },
             { role: 'user', content: prompt },
           ],
           temperature: 0.2,
-          max_tokens: 220,
+          max_tokens: maxTokens,
         }),
         signal: controller.signal,
         cache: 'no-store',
@@ -93,10 +101,10 @@ export async function POST(request: Request) {
         },
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: 'You are a cautious descriptive market-data analyst. Never promise outcomes or direct trades.' }],
+            parts: [{ text: systemMessage }],
           },
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 220 },
+          generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens },
         }),
         signal: controller.signal,
         cache: 'no-store',

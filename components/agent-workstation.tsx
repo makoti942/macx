@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity, ArrowDownRight, ArrowUpRight, Bot, BrainCircuit,
   Check, ChevronDown, ChevronUp, CircleDot, Gauge, LockKeyhole, Play, Settings2,
@@ -12,17 +12,20 @@ import { Button } from '@/components/ui/button';
 import type { ActiveSymbol } from '@deriv/core';
 import type { GrowthRate, OpenPosition } from '../lib/types';
 import type { AccumulatorProposalInfo } from '../hooks/use-accumulator-proposal';
+import { useAgentSwarm, SIGNAL_STABLE_MS } from '../hooks/use-agent-swarm';
+import type { AgentCallInput, SwarmAgentSpec } from '../hooks/use-agent-swarm';
+import type { SwarmAgentId, SwarmSnapshot } from '../lib/agent-swarm';
 import { getSymbolDisplayName } from '../lib/active-symbols-display-names';
 
 const providers = ['Groq', 'OpenRouter', 'Google Gemini'];
 const agentSpecs = [
-  { id: 'spike', title: 'Spike observer', short: 'SPIKE', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest absolute tick move with its recent mean. Flag outliers and uncertainty; never claim to predict a spike.', color: 'text-orange-300' },
-  { id: 'indicators', title: 'Momentum & indicator desk', short: 'MOMENTUM', role: 'Trend / momentum stack', icon: Waves, task: 'Analyze the observed MACD and signal, RSI(14), stochastic %K/%D, ROC(14), tick-range ATR proxy, and Bollinger %B/width together. Explain disagreements, warm-up limits, and that these lagging indicators do not guarantee direction.', color: 'text-violet-300' },
-  { id: 'ticks', title: 'Tick statistician', short: 'TICKS', role: 'Tick distribution', icon: Signal, task: 'Summarize sample size, last-digit frequencies and recent direction counts. Keep sample-window caveats visible.', color: 'text-blue-300' },
-  { id: 'barrier', title: 'Barrier monitor', short: 'BARRIER', role: 'Contract geometry', icon: Gauge, task: 'Track live spot against quoted upper/lower barriers and state distances. A touch/cross can end an Accumulator with the stake lost.', color: 'text-amber-300' },
-  { id: 'entry', title: 'Entry / exit reviewer', short: 'ENTRY', role: 'Human checklist', icon: ShieldAlert, task: 'Explain the transparent local review checklist and current exit risks for a human decision. Never submit, sell, or close a contract.', color: 'text-emerald-300' },
-  { id: 'master', title: 'Master agent', short: 'MASTER', role: 'Synthesis · manual only', icon: BrainCircuit, task: 'Combine specialist observations, surface disagreement and uncertainty, and present a review. Trading decisions and execution remain manual.', color: 'text-fuchsia-300' },
-];
+  { id: 'spike', title: 'Spike observer', short: 'SPIKE', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest move with its recent mean. Return WAIT/CLOSE on a genuine outlier, HOLD otherwise, and never claim to predict a spike.', color: 'text-orange-300' },
+  { id: 'indicators', title: 'Momentum & indicator desk', short: 'MOMENTUM', role: 'Trend / momentum stack', icon: Waves, task: 'Score MACD/signal, RSI(14), stochastic %K/%D, ROC(14), ATR proxy and Bollinger %B together. Return BUY only on strong confluence and note lagging-indicator limits.', color: 'text-violet-300' },
+  { id: 'ticks', title: 'Tick statistician', short: 'TICKS', role: 'Tick distribution', icon: Signal, task: 'Summarize sample size and recent direction counts. Treat direction as weak evidence and return WAIT until the sample is large enough.', color: 'text-blue-300' },
+  { id: 'barrier', title: 'Barrier monitor', short: 'BARRIER', role: 'Contract geometry', icon: Gauge, task: 'Track spot against quoted barriers. Barrier proximity or a cross is a risk veto: WAIT before entry, CLOSE for an existing contract.', color: 'text-amber-300' },
+  { id: 'entry', title: 'Entry / exit reviewer', short: 'ENTRY', role: 'Checklist + risk gate', icon: ShieldAlert, task: 'Apply the shared checklist, respect peer risk flags, and choose one action. Avoid fresh entries when evidence is incomplete.', color: 'text-emerald-300' },
+  { id: 'master', title: 'Master agent', short: 'MASTER', role: 'Synthesis · consensus', icon: BrainCircuit, task: 'Synthesize every specialist report on the shared blackboard into one action, confidence, and growth rate. Surface disagreement and uncertainty; do not invent certainty.', color: 'text-fuchsia-300' },
+] as const;
 const orbitPositions: Record<string, { left: number; top: number }> = {
   spike: { left: 50, top: 9 },
   indicators: { left: 87, top: 37 },
@@ -95,24 +98,23 @@ export function AgentWorkstation({
   const [aiCooldown, setAiCooldown] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState('master');
 
-  // ── Auto-pilot ─────────────────────────────────────────────────────────────
-  // The only manual control is Run / Stop. Stake and growth rate are derived
-  // automatically; the local review signal drives entries and exits.
+  // ── Agent-controlled auto mode ─────────────────────────────────────────────
+  // RUN starts the swarm. The swarm waits for a stable, shared decision, then
+  // the client state machine buys, waits for a CLOSE decision, and sells.
   const [autoRunning, setAutoRunning] = useState(false);
-  // Chart-first layout by default: the signal orbit and input panels are hidden
-  // behind the header toggle, and auto mode keeps them hidden.
+  // Layout is user-controlled: pressing RUN never hides or resizes panels.
   const [panelsOpen, setPanelsOpen] = useState(false);
   const [autoStake, setAutoStake] = useState(() => parseFloat(stake) || 1);
   const [autoMaxTrades, setAutoMaxTrades] = useState(10);
   const [autoTrades, setAutoTrades] = useState(0);
   const [autoStopReason, setAutoStopReason] = useState('');
   const [autoLog, setAutoLog] = useState<string[]>([]);
-  const lastActionRef = useRef(0);
-  const lastBuyRef = useRef(0);
-  const lastSellRef = useRef(0);
+  const [autoPhase, setAutoPhase] = useState<'IDLE' | 'WAITING_FOR_ENTRY' | 'IN_POSITION' | 'WAITING_FOR_EXIT'>('IDLE');
   const lastRateChangeRef = useRef(0);
-  const buyPendingRef = useRef(false);
-  const sellPendingRef = useRef(false);
+  const pendingRef = useRef(false);
+  const pendingSinceRef = useRef(0);
+  const failureRef = useRef(0);
+  const retryAtRef = useRef(0);
   const volHistoryRef = useRef<number[]>([]);
 
   useEffect(() => {
@@ -191,13 +193,140 @@ export function AgentWorkstation({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, symbol?.underlying_symbol, analytics.data.length]);
 
+  // ── Shared swarm snapshot ──────────────────────────────────────────────────
+  const growthRateOptionsNum = useMemo(
+    () => growthRateOptions.map(option => option.value).filter(Number.isFinite).sort((a, b) => a - b),
+    [growthRateOptions]
+  );
+  const volBaseline = useMemo(() => {
+    const sorted = [...volHistoryRef.current].filter(Number.isFinite).sort((a, b) => a - b);
+    return sorted.length >= 8 ? sorted[Math.floor(sorted.length / 2)] : analytics.vol ?? 0;
+    // volHistoryRef is appended as new volatility samples arrive with analytics.vol.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analytics.vol]);
+  const volatilityRatio = analytics.vol !== null && volBaseline > 0 ? analytics.vol / volBaseline : 1;
+  const swarmSnapshot: SwarmSnapshot = useMemo(() => ({
+    symbol: symbol?.underlying_symbol ?? '',
+    market: marketName,
+    pipSize,
+    sampleTicks: analytics.data.length,
+    latestPrices: analytics.data.slice(-12),
+    spot,
+    highBarrier: Number.isFinite(high) ? high : null,
+    lowBarrier: Number.isFinite(low) ? low : null,
+    minGap,
+    barrierNear,
+    barrierCrossed: Boolean(proposal?.hasCrossedBarrier),
+    realizedVolatilityPercent: analytics.vol,
+    volatilityRatio,
+    spikeRatio: analytics.spikeRatio,
+    macd: analytics.macd,
+    macdSignal: analytics.macdSignal,
+    rsi14: analytics.rsi14,
+    stochasticK: analytics.stochasticK,
+    stochasticD: analytics.stochasticD,
+    roc14: analytics.roc14,
+    atrProxy14: analytics.atrProxy14,
+    bollingerPctB: analytics.bollingerPctB,
+    bollingerWidth: analytics.bollingerWidth,
+    ups: analytics.ups,
+    downs: analytics.downs,
+    hasPosition: Boolean(activePosition),
+    growthRateOptions: growthRateOptionsNum,
+    currentGrowthRate: growthRate,
+    stake: parseFloat(stake) || 0,
+  }), [symbol, marketName, pipSize, analytics, spot, high, low, minGap, barrierNear, proposal, volatilityRatio, activePosition, growthRateOptionsNum, growthRate, stake]);
+
+  // One proxy call for any agent. Structured JSON is validated by useAgentSwarm.
+  const callAgent = useCallback(async ({ agentId, task, context, json }: AgentCallInput) => {
+    const model = models.find(item => `${item.provider} / ${item.model}` === assignments[agentId]);
+    if (!model || !providers.includes(model.provider)) {
+      return { error: `No supported model is assigned to ${agentId}. Assign one in Models, or rely on local agents.` };
+    }
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12_000);
+    try {
+      const response = await fetch('/api/agent-analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        signal: controller.signal,
+        body: JSON.stringify({
+          provider: model.provider,
+          model: model.model,
+          apiKey: model.key,
+          task,
+          context,
+          json,
+        }),
+      });
+      const payload = await response.json().catch(() => ({})) as { text?: string; error?: string };
+      if (!response.ok || !payload.text) return { error: payload.error || `Analysis failed (${response.status}).` };
+      return { text: payload.text };
+    } catch (error) {
+      return { error: error instanceof Error && error.name === 'AbortError' ? 'Model request timed out.' : error instanceof Error ? error.message : 'Model request failed.' };
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }, [assignments, models]);
+
+  const handleSwarmReport = useCallback((agentId: SwarmAgentId, text: string) => {
+    setAnalysisResults(prev => ({ ...prev, [agentId]: text }));
+    setAnalysisErrors(prev => {
+      const next = { ...prev };
+      delete next[agentId];
+      return next;
+    });
+    if (agentId !== 'master') {
+      const id = Date.now();
+      setTransferPackets([{ id, from: agentId }]);
+      setDataBus(prev => [{ id, agent: agentId.toUpperCase(), status: 'AI DECISION', message: text.slice(0, 120) }, ...prev].slice(0, 5));
+    }
+    setEvents(prev => [{ id: Date.now(), agent: 'Swarm', message: `${agentId} shared a structured decision.`, time: new Date().toLocaleTimeString() }, ...prev].slice(0, 6));
+  }, []);
+
+  const handleSwarmError = useCallback((agentId: SwarmAgentId, message: string) => {
+    setAnalysisErrors(prev => ({ ...prev, [agentId]: message }));
+    setEvents(prev => [{ id: Date.now(), agent: 'Swarm', message: `${agentId} model unavailable: ${message.slice(0, 90)}`, time: new Date().toLocaleTimeString() }, ...prev].slice(0, 6));
+  }, []);
+
+  const swarmAgents: SwarmAgentSpec[] = agentSpecs.map(agent => ({ id: agent.id, title: agent.title, task: agent.task }));
+  const swarm = useAgentSwarm({
+    enabled: autoRunning,
+    snapshot: swarmSnapshot,
+    agents: swarmAgents,
+    assignments,
+    models,
+    callAgent,
+    onReport: handleSwarmReport,
+    onError: handleSwarmError,
+  });
+
+  // The local checklist is shown for transparency, but execution follows the
+  // confirmed shared-agent decision, not this single-source heuristic.
+  const localSignal = activePosition
+    ? (proposal?.hasCrossedBarrier || barrierNear || spikeFlag ? 'CLOSE REVIEW' : 'HOLD / MONITOR')
+    : !connected || !proposal || analytics.data.length < 30 || !indicatorReady || spikeFlag || barrierNear || proposal?.hasCrossedBarrier || !momentumAligned
+      ? 'WAIT'
+      : 'BUY CANDIDATE';
+  const localReason = !connected || !proposal ? 'Waiting for a live connection and valid quote.'
+    : analytics.data.length < 30 || !indicatorReady ? 'Collecting enough tick history to warm up the indicator stack.'
+      : 'Single-source checklist only — the swarm uses shared peer evidence.';
+  const tradeSignal = swarm.decision.action;
+  const displayedSignal = swarm.stableForMs >= SIGNAL_STABLE_MS ? swarm.decision.action : swarm.candidate.action;
+  const signalReason = swarm.candidate.reason;
+  const signalTone = displayedSignal === 'BUY' ? 'text-emerald-300' : displayedSignal === 'CLOSE' ? 'text-rose-300' : displayedSignal === 'HOLD' ? 'text-cyan-200' : 'text-amber-200';
+  const stabilityPct = Math.round((swarm.stableForMs / SIGNAL_STABLE_MS) * 100);
+  const swarmStatus = swarm.aiBusy ? 'AI SHARING' : swarm.lastAiAt ? `AI ${new Date(swarm.lastAiAt).toLocaleTimeString()}` : 'LOCAL AGENTS';
+  const voteSummary = Object.entries(swarm.candidate.votes).map(([agent, vote]) => `${agent}:${vote}`).join(' · ');
+
   const readings = {
     spike: { status: spikeFlag ? 'OUTLIER' : analytics.data.length >= 30 ? 'CLEAR' : 'WARM-UP', finding: analytics.spikeRatio === null ? 'Collecting prior moves.' : `${fmt(analytics.spikeRatio, 1)}× the recent mean move; retrospective, not a forecast.` },
     indicators: { status: !indicatorReady ? 'WARM-UP' : momentumAligned ? 'STACK ALIGNED' : 'MIXED', finding: `${trend} · RSI14 ${fmt(analytics.rsi14, 1)} · Stoch ${fmt(analytics.stochasticK, 1)}/${fmt(analytics.stochasticD, 1)} · ROC14 ${fmt(analytics.roc14, 3)}% · ATR proxy ${fmt(analytics.atrProxy14, 5)} · BB %B ${fmt(analytics.bollingerPctB, 2)} / width ${fmt(analytics.bollingerWidth, 2)}%.` },
     ticks: { status: analytics.digits >= 30 ? 'READY' : 'WARM-UP', finding: `${analytics.data.length} prices · ${analytics.ups} up / ${analytics.downs} down · ${analytics.digits} digit samples.` },
     barrier: { status: !proposal ? 'NO QUOTE' : proposal.hasCrossedBarrier ? 'CROSSED' : barrierNear ? 'NEAR' : 'IN RANGE', finding: proposal ? `High gap ${fmt(highGap, 5)} · low gap ${fmt(lowGap, 5)}. Barrier touch/cross can end the contract.` : 'Waiting for quote/barriers.' },
     entry: { status: spikeFlag || barrierNear || proposal?.hasCrossedBarrier ? 'REVIEW' : 'HUMAN', finding: spikeFlag ? 'Recent outlier: pause for human review.' : proposal?.hasCrossedBarrier ? 'Barrier crossed: inspect position manually.' : barrierNear ? 'Spot within 10 pip increments of a barrier.' : 'Checklist only; human decision required.' },
-    master: { status: activePosition ? 'POSITION OPEN' : proposal ? 'REVIEW' : 'WAITING', finding: activePosition ? `Contract #${activePosition.contract_id} · exit remains manual.` : proposal ? `Quoted max payout ${fmt(proposal.maxPayout, 2)} USD.` : 'Waiting for a valid quote.' },
+    master: { status: autoRunning ? `${swarm.decision.action} · ${swarm.decision.confidence}%` : activePosition ? 'POSITION OPEN' : proposal ? 'REVIEW' : 'WAITING', finding: autoRunning ? `Shared decision from ${swarm.candidate.agentCount} agents · ${swarmStatus} · ${voteSummary || 'no votes yet'}.` : activePosition ? `Contract #${activePosition.contract_id} · manual exit available.` : proposal ? `Quoted max payout ${fmt(proposal.maxPayout, 2)} USD.` : 'Waiting for a valid quote.' },
   } as const;
 
   useEffect(() => {
@@ -214,27 +343,13 @@ export function AgentWorkstation({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, analytics.data, spot, symbol?.underlying_symbol]);
 
-  const tradeSignal = activePosition
-    ? (proposal?.hasCrossedBarrier || barrierNear || spikeFlag ? 'CLOSE REVIEW' : 'HOLD / MONITOR')
-    : !connected || !proposal || analytics.data.length < 30 || !indicatorReady || spikeFlag || barrierNear || proposal?.hasCrossedBarrier || !momentumAligned
-      ? 'WAIT'
-      : 'BUY CANDIDATE';
-  const signalReason = activePosition
-    ? tradeSignal === 'CLOSE REVIEW' ? 'Barrier proximity, a barrier crossing or a recent outlier needs your review.' : 'No local risk flag; continue monitoring. This is not a safety guarantee.'
-    : tradeSignal === 'BUY CANDIDATE'
-      ? 'Checklist: 30+ ticks, momentum stack aligned, no 3× outlier, and no near-barrier flag.'
-      : !connected || !proposal ? 'Waiting for a live connection and valid Accumulator quote.'
-        : analytics.data.length < 30 || !indicatorReady ? 'Collecting enough tick history to warm up the momentum stack.'
-          : spikeFlag ? 'Recent move outlier: pause for human review.'
-            : barrierNear || proposal?.hasCrossedBarrier ? 'Barrier risk is near or crossed: review before any action.'
-              : 'Momentum indicators disagree or do not meet the checklist; wait for a new review.';
-  const signalTone = tradeSignal === 'BUY CANDIDATE' ? 'text-emerald-300' : tradeSignal === 'CLOSE REVIEW' ? 'text-rose-300' : tradeSignal === 'HOLD / MONITOR' ? 'text-cyan-200' : 'text-amber-200';
+  // ── Swarm-driven execution ─────────────────────────────────────────────────
+  const pushAutoLog = (message: string) => {
+    setAutoLog(prev => [`${new Date().toLocaleTimeString()} · ${message}`, ...prev].slice(0, 8));
+    pushEvent('Auto', message);
+  };
 
-  // ── Auto volatility → growth rate ──────────────────────────────────────────
-  // Compare current realized variability with a rolling baseline of recent
-  // volatility samples. Higher volatility selects a lower growth rate (wider
-  // barriers); calm conditions allow a higher rate. Options always come from
-  // the live Deriv quote, so we never send an unsupported value.
+  // Rolling volatility baseline feeds the shared growth-rate decision.
   useEffect(() => {
     if (!autoRunning || analytics.vol === null || !Number.isFinite(analytics.vol)) return;
     const history = volHistoryRef.current;
@@ -243,114 +358,52 @@ export function AgentWorkstation({
     if (history.length > 120) history.shift();
   }, [autoRunning, analytics.vol]);
 
-  const autoGrowthRate = useMemo<GrowthRate>(() => {
-    const options = growthRateOptions.map(option => option.value).filter(Number.isFinite).sort((a, b) => a - b);
-    if (!options.length) return growthRate;
-    const vol = analytics.vol;
-    if (vol === null || !Number.isFinite(vol)) return options[Math.floor(options.length / 2)];
-    const sorted = [...volHistoryRef.current].filter(Number.isFinite).sort((a, b) => a - b);
-    const baseline = sorted.length >= 8 ? sorted[Math.floor(sorted.length / 2)] : vol;
-    const ratio = baseline > 0 ? vol / baseline : 1;
-    const last = options.length - 1;
-    let index: number;
-    if (spikeFlag || ratio > 2.2) index = 0;
-    else if (ratio > 1.6) index = Math.round(last * 0.25);
-    else if (ratio > 1.05) index = Math.round(last * 0.5);
-    else if (ratio > 0.6) index = Math.round(last * 0.75);
-    else index = last;
-    return options[Math.max(0, Math.min(last, index))] as GrowthRate;
-  }, [analytics.vol, spikeFlag, growthRateOptions, growthRate]);
-
-  const pushAutoLog = (message: string) => {
-    setAutoLog(prev => [`${new Date().toLocaleTimeString()} · ${message}`, ...prev].slice(0, 6));
-    pushEvent('Auto', message);
-  };
-
-  // Apply the auto stake without requiring the user to touch the form.
+  // Apply the configured auto stake without requiring a manual field edit.
   useEffect(() => {
     if (!autoRunning) return;
     const current = parseFloat(stake);
     if (!Number.isFinite(current) || Math.abs(current - autoStake) > 0.001) onStakeChange(String(autoStake));
   }, [autoRunning, autoStake, stake, onStakeChange]);
 
-  // Change rate only between trades and with a cooldown: every change
-  // resubscribes the live proposal, so doing it per tick would break quotes.
+  // Growth rate follows the stable swarm choice. It can update during a run,
+  // including while a contract is open (the new rate applies to the next quote).
   useEffect(() => {
-    if (!autoRunning || activePosition) return;
+    if (!autoRunning || pendingRef.current) return;
+    // Candidate analysis keeps updating even while the confirmed action is
+    // locked, so a better volatility/rate choice can be applied immediately.
+    const rate = swarm.candidate.growthRate;
+    if (rate === null || !growthRateOptionsNum.includes(rate) || rate === growthRate) return;
     const now = Date.now();
-    if (now - lastRateChangeRef.current < 20_000 || autoGrowthRate === growthRate) return;
+    if (now - lastRateChangeRef.current < 5_000) return;
     lastRateChangeRef.current = now;
-    setGrowthRate(autoGrowthRate);
-    pushAutoLog(`Volatility auto-selected ${(autoGrowthRate * 100).toFixed(0)}% growth rate.`);
+    setGrowthRate(rate as GrowthRate);
+    pushAutoLog(`Swarm changed growth rate to ${(rate * 100).toFixed(0)}%.`);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunning, activePosition, autoGrowthRate, growthRate, setGrowthRate]);
+  }, [autoRunning, swarm.candidate.growthRate, growthRate, growthRateOptionsNum, setGrowthRate]);
 
-  // Buy/sell errors used to be stored but never rendered in the live app.
+  // Trade errors are visible, but a single broker rejection does not end the run.
   useEffect(() => {
     const message = buyError || sellError;
     if (message) toast.error('Trade failed', { description: message });
   }, [buyError, sellError]);
 
-  // A broker error stops the run instead of blindly retrying with real money.
-  useEffect(() => {
-    const message = buyError || sellError;
-    if (!autoRunning || !message) return;
-    setAutoRunning(false);
-    setAutoStopReason(message);
-    pushAutoLog(`Stopped after broker error: ${message}`);
-    clearTradingError?.();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunning, buyError, sellError, clearTradingError]);
-
-  // ── Auto execution loop ────────────────────────────────────────────────────
-  // Entries and exits come from the same local review signal shown to a human.
-  // Pending flags + throttles prevent duplicate orders while the socket echoes.
   useEffect(() => {
     if (!autoRunning) return;
-    const step = () => {
-      if (!connected || !authenticated || buying || closing) return;
-      if (activePosition) {
-        buyPendingRef.current = false;
-        // Deriv may reject an immediate sell (contract not yet valid to sell).
-        // Retry on later polls until the position is actually gone.
-        if (Date.now() - lastSellRef.current > 5_000) sellPendingRef.current = false;
-      } else {
-        if (Date.now() - lastBuyRef.current > 15_000) buyPendingRef.current = false;
-      }
-
-      if (autoTrades >= autoMaxTrades) {
-        setAutoRunning(false);
-        setAutoStopReason(`Session limit reached (${autoMaxTrades} trades).`);
-        pushAutoLog('Session trade limit reached — auto stopped.');
-        return;
-      }
-      const now = Date.now();
-      if (now - lastActionRef.current < 3_000) return;
-
-      if (activePosition) {
-        // Deriv rejects sells on contracts not yet valid to sell. Wait for the
-        // server flag instead of burning a broker error (which stops the run).
-        if (tradeSignal !== 'CLOSE REVIEW' || sellPendingRef.current || !activePosition.is_valid_to_sell) return;
-        lastActionRef.current = now;
-        lastSellRef.current = now;
-        sellPendingRef.current = true;
-        pushAutoLog(`Close signal → selling contract #${activePosition.contract_id}.`);
-        onClose(activePosition.contract_id, activePosition.bid_price);
-        return;
-      }
-      if (tradeSignal !== 'BUY CANDIDATE' || !proposal || buyPendingRef.current) return;
-      lastActionRef.current = now;
-      lastBuyRef.current = now;
-      buyPendingRef.current = true;
-      setAutoTrades(count => count + 1);
-      pushAutoLog(`Buy signal → buying ${symbol?.underlying_symbol ?? 'market'} at $${autoStake}.`);
-      onBuy();
-    };
-    step();
-    const timer = window.setInterval(step, 2_000);
-    return () => window.clearInterval(timer);
+    const message = buyError || sellError;
+    if (!message) return;
+    pendingRef.current = false;
+    swarm.releaseDecision();
+    failureRef.current += 1;
+    const delay = Math.min(5_000 * failureRef.current, 20_000);
+    retryAtRef.current = Date.now() + delay;
+    pushAutoLog(`Broker rejected the order (${message}). Retry ${failureRef.current}/5 in ${delay / 1000}s.`);
+    if (failureRef.current >= 5) {
+      setAutoRunning(false);
+      setAutoStopReason(`Stopped after 5 rejected orders: ${message}`);
+    }
+    clearTradingError?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunning, connected, authenticated, buying, closing, activePosition, proposal, tradeSignal, onBuy, onClose, autoMaxTrades, autoTrades, autoStake, symbol?.underlying_symbol]);
+  }, [autoRunning, buyError, sellError, clearTradingError, swarm.releaseDecision]);
 
   // Never keep trading after the socket or Deriv session disappears.
   useEffect(() => {
@@ -359,23 +412,103 @@ export function AgentWorkstation({
     setAutoStopReason(!authenticated ? 'Deriv session ended — log in again to run auto.' : 'Deriv connection lost — auto stopped.');
   }, [autoRunning, connected, authenticated]);
 
+  // Explicit buy → wait → sell → wait state machine driven only by confirmed decisions.
+  useEffect(() => {
+    if (!autoRunning) return;
+    const step = () => {
+      const now = Date.now();
+      if (!connected || !authenticated || buying || closing || now < retryAtRef.current) return;
+
+      if (pendingRef.current) {
+        if (now - pendingSinceRef.current < 8_000) return;
+        pendingRef.current = false;
+        pushAutoLog('Order echo timed out — resuming shared-agent monitoring.');
+      }
+
+      if (autoTrades >= autoMaxTrades) {
+        setAutoRunning(false);
+        setAutoStopReason(`Session limit reached (${autoMaxTrades} trades).`);
+        pushAutoLog('Session trade limit reached — auto stopped.');
+        return;
+      }
+
+      const action = swarm.decision.action;
+      const confidence = swarm.decision.confidence;
+
+      if (activePosition) {
+        // An exit was requested. If Deriv rejected it or the echo timed out,
+        // go back to watching for a fresh CLOSE decision instead of stalling.
+        if (autoPhase === 'WAITING_FOR_EXIT') {
+          if (pendingRef.current) return;
+          setAutoPhase('IN_POSITION');
+          pushAutoLog('Exit not confirmed — watching for another CLOSE decision.');
+          swarm.releaseDecision();
+          return;
+        }
+        if (autoPhase !== 'IN_POSITION') {
+          setAutoPhase('IN_POSITION');
+          pushAutoLog(autoPhase === 'WAITING_FOR_ENTRY'
+            ? `Entry confirmed · contract #${activePosition.contract_id}. Waiting for a CLOSE decision.`
+            : `Detected open contract #${activePosition.contract_id}. Waiting for a CLOSE decision.`);
+          return;
+        }
+        // Deriv rejects sells before is_valid_to_sell; wait for the server flag.
+        if (!activePosition.is_valid_to_sell || action !== 'CLOSE') return;
+        pendingRef.current = true;
+        pendingSinceRef.current = now;
+        setAutoPhase('WAITING_FOR_EXIT');
+        failureRef.current = 0;
+        pushAutoLog(`Stable CLOSE signal (${confidence}%) → selling contract #${activePosition.contract_id}.`);
+        onClose(activePosition.contract_id, activePosition.bid_price);
+        swarm.releaseDecision();
+        return;
+      }
+
+      if (autoPhase === 'WAITING_FOR_ENTRY' || autoPhase === 'WAITING_FOR_EXIT') {
+        const wasExit = autoPhase === 'WAITING_FOR_EXIT';
+        setAutoPhase('IDLE');
+        retryAtRef.current = now + 6_000;
+        pushAutoLog(wasExit ? 'Exit confirmed. Waiting before the next entry.' : 'Entry did not confirm. Cooling down before retry.');
+        return;
+      }
+
+      if (action !== 'BUY' || confidence < 55 || !proposal) return;
+      pendingRef.current = true;
+      pendingSinceRef.current = now;
+      setAutoPhase('WAITING_FOR_ENTRY');
+      setAutoTrades(count => count + 1);
+      failureRef.current = 0;
+      pushAutoLog(`Stable BUY signal (${confidence}%) → buying ${symbol?.underlying_symbol ?? 'market'} at $${autoStake}.`);
+      onBuy();
+      swarm.releaseDecision();
+    };
+    step();
+    const timer = window.setInterval(step, 1_000);
+    return () => window.clearInterval(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunning, connected, authenticated, buying, closing, activePosition, proposal, swarm.decision, autoMaxTrades, autoTrades, autoStake, autoPhase, symbol?.underlying_symbol, onBuy, onClose, swarm.releaseDecision]);
+
   const startAuto = () => {
     if (!connected || !authenticated) return;
     clearTradingError?.();
+    swarm.releaseDecision();
     setAutoStopReason('');
     setAutoLog([]);
     setAutoTrades(0);
-    lastActionRef.current = 0;
-    lastBuyRef.current = 0;
-    lastSellRef.current = 0;
-    buyPendingRef.current = false;
-    sellPendingRef.current = false;
+    setAutoPhase(activePosition ? 'IN_POSITION' : 'IDLE');
+    failureRef.current = 0;
+    retryAtRef.current = 0;
+    pendingRef.current = false;
+    pendingSinceRef.current = 0;
+    lastRateChangeRef.current = 0;
     setAutoRunning(true);
-    pushAutoLog(`Auto started · $${autoStake} stake · max ${autoMaxTrades} trades.`);
+    pushAutoLog(`Agent swarm started · $${autoStake} stake · max ${autoMaxTrades} trades.`);
   };
   const stopAuto = () => {
     setAutoRunning(false);
-    pushAutoLog('Auto stopped by user.');
+    setAutoPhase('IDLE');
+    swarm.releaseDecision();
+    pushAutoLog('Auto stopped by user. Any open contract is untouched.');
   };
 
   const saveModels = (next: SavedModel[]) => {
@@ -456,17 +589,18 @@ export function AgentWorkstation({
   const closePosition = () => { if (activePosition) onClose(activePosition.contract_id, activePosition.bid_price); };
   const latestEvent = events[0];
   const barrierWarning = proposal?.hasCrossedBarrier || barrierNear;
-  const showPanels = panelsOpen && !autoRunning;
+  // Layout is independent of RUN: pressing Run never hides or resizes panels.
+  const showPanels = panelsOpen;
   const runDisabled = !connected || !authenticated || buying || closing;
 
   return (
     <div className={`agent-station flex min-h-0 flex-1 overflow-hidden px-2 py-1.5 sm:px-3 ${showPanels ? '' : 'is-compact'}`}>
       <div className="agent-shell mx-auto flex h-full min-h-0 w-full max-w-[1800px] flex-col gap-1.5">
         <header className="station-header flex shrink-0 items-center justify-between gap-2 rounded-lg border border-cyan-400/15 bg-[#08111b] px-2.5 py-1.5">
-          <div className="flex min-w-0 items-center gap-2"><div className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-4 w-4 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400"/></div><div className="min-w-0"><div className="truncate font-mono text-[11px] font-bold tracking-[.16em] text-slate-100">MACX // AGENT STATION</div><div className="hidden font-mono text-[8px] tracking-wider text-slate-500 sm:block">{autoRunning ? 'AUTO EXECUTION · VOL-DRIVEN' : showPanels ? 'LIVE OBSERVATION · MANUAL EXECUTION' : 'CHART FOCUS · MANUAL EXECUTION'}</div></div></div>
+          <div className="flex min-w-0 items-center gap-2"><div className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-4 w-4 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400"/></div><div className="min-w-0"><div className="truncate font-mono text-[11px] font-bold tracking-[.16em] text-slate-100">MACX // AGENT STATION</div><div className="hidden font-mono text-[8px] tracking-wider text-slate-500 sm:block">{autoRunning ? 'AUTO EXECUTION · AGENT SWARM' : showPanels ? 'LIVE OBSERVATION · MANUAL EXECUTION' : 'CHART FOCUS · MANUAL EXECUTION'}</div></div></div>
           <div className="flex shrink-0 items-center gap-1.5">
             <span className={`flex items-center gap-1 rounded-full border px-2 py-1 font-mono text-[8px] ${connected ? 'border-emerald-400/20 bg-emerald-400/5 text-emerald-300' : 'border-rose-400/20 bg-rose-400/5 text-rose-300'}`}><span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`}/>{connected ? 'LIVE' : 'OFFLINE'}</span>
-            {!autoRunning && <Button variant="ghost" size="sm" onClick={() => setPanelsOpen(value => !value)} title={panelsOpen ? 'Focus chart (hide control panels)' : 'Show control panels'} className="h-7 border border-slate-700 bg-slate-900 px-1.5 text-slate-300 hover:bg-slate-800">{panelsOpen ? <ChevronUp className="h-3.5 w-3.5"/> : <ChevronDown className="h-3.5 w-3.5"/>}</Button>}
+            <Button variant="ghost" size="sm" onClick={() => setPanelsOpen(value => !value)} title={panelsOpen ? 'Focus chart (hide control panels)' : 'Show control panels'} className="h-7 border border-slate-700 bg-slate-900 px-1.5 text-slate-300 hover:bg-slate-800">{panelsOpen ? <ChevronUp className="h-3.5 w-3.5"/> : <ChevronDown className="h-3.5 w-3.5"/>}</Button>
             {autoRunning ? (
               <Button size="sm" onClick={stopAuto} className="h-7 border border-rose-300/30 bg-rose-500/15 px-2 font-mono text-[9px] font-bold text-rose-100 hover:bg-rose-500/25"><Square className="mr-1 h-3 w-3"/>STOP</Button>
             ) : (
@@ -507,7 +641,7 @@ export function AgentWorkstation({
                 const isAlert = reading.status === 'OUTLIER' || reading.status === 'NEAR' || reading.status === 'CROSSED' || (agent.id === 'entry' && (spikeFlag || barrierNear || proposal?.hasCrossedBarrier));
                 return <button key={agent.id} type="button" onClick={() => setSelectedAgentId(agent.id)} title={`${agent.title}: ${reading.finding}`} aria-label={`${agent.title}, ${reading.status}`} aria-pressed={selectedAgentId === agent.id} className={`agent-robot absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center rounded-full border bg-[#0a1420]/95 shadow-[0_0_18px_rgba(34,211,238,.08)] transition-all hover:scale-105 ${selectedAgentId === agent.id ? 'border-cyan-300/80 ring-2 ring-cyan-300/25' : isAlert ? 'border-rose-400/55' : 'border-slate-700 hover:border-cyan-300/50'}`} style={{ left: `${pos.left}%`, top: `${pos.top}%` }}><Icon className={`mb-0.5 h-4 w-4 ${agent.color}`}/><span className="font-mono text-[8px] font-bold tracking-wide text-slate-200">{agent.short}</span><span className={`mt-0.5 max-w-[62px] truncate font-mono text-[6px] ${isAlert ? 'text-rose-300' : 'text-slate-500'}`}>{reading.status}</span></button>;
               })}
-              <button type="button" onClick={() => setSelectedAgentId('master')} aria-label="Master agent center" aria-pressed={selectedAgentId === 'master'} className={`master-core absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center rounded-full border bg-[#101323]/95 shadow-[0_0_26px_rgba(217,70,239,.18)] transition-all ${selectedAgentId === 'master' ? 'border-fuchsia-300/80 ring-2 ring-fuchsia-300/20' : 'border-fuchsia-400/35'}`}><BrainCircuit className="h-5 w-5 text-fuchsia-300"/><span className="mt-0.5 font-mono text-[8px] font-bold tracking-widest text-fuchsia-100">MASTER</span><span className="font-mono text-[6px] text-slate-500">MANUAL ONLY</span></button>
+              <button type="button" onClick={() => setSelectedAgentId('master')} aria-label="Master agent center" aria-pressed={selectedAgentId === 'master'} className={`master-core absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center rounded-full border bg-[#101323]/95 shadow-[0_0_26px_rgba(217,70,239,.18)] transition-all ${selectedAgentId === 'master' ? 'border-fuchsia-300/80 ring-2 ring-fuchsia-300/20' : 'border-fuchsia-400/35'}`}><BrainCircuit className="h-5 w-5 text-fuchsia-300"/><span className="mt-0.5 font-mono text-[8px] font-bold tracking-widest text-fuchsia-100">MASTER</span><span className="font-mono text-[6px] text-slate-500">CONSENSUS</span></button>
               {transferPackets.map((packet, index) => <span key={`${packet.id}-${packet.from}`} className="orbit-packet absolute z-20 h-1.5 w-1.5 rounded-full bg-cyan-200 shadow-[0_0_10px_#67e8f9]" style={{ left: `${orbitPositions[packet.from]?.left ?? 50}%`, top: `${orbitPositions[packet.from]?.top ?? 10}%`, animationDelay: `${index * 80}ms` } as CSSProperties} title={`${packet.from} live data sent to Master`}/>)}
             </div>
             <span className="absolute bottom-1 left-2 max-w-[calc(100%-16px)] truncate font-mono text-[7px] text-slate-600">{latestEvent ? `${latestEvent.time} · ${latestEvent.agent}: ${latestEvent.message}` : 'Select a robot to inspect its live finding.'}</span>
@@ -515,7 +649,7 @@ export function AgentWorkstation({
 
           <div className="station-side grid min-h-0 grid-rows-[auto_minmax(0,1fr)_minmax(66px,.35fr)] gap-1.5">
             <section className="signal-panel grid grid-cols-[minmax(0,1fr)_minmax(112px,.85fr)] gap-1.5 rounded-xl border border-slate-800 bg-[#0a111a] p-1.5">
-              <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-[#080e15] px-2 py-1"><div className={`grid h-8 w-8 shrink-0 place-items-center rounded-full border ${tradeSignal === 'BUY CANDIDATE' ? 'border-emerald-400/40 bg-emerald-400/10' : tradeSignal === 'CLOSE REVIEW' ? 'border-rose-400/40 bg-rose-400/10' : 'border-amber-400/30 bg-amber-400/5'}`}><span className={`h-2.5 w-2.5 rounded-full ${tradeSignal === 'BUY CANDIDATE' ? 'bg-emerald-300' : tradeSignal === 'CLOSE REVIEW' ? 'bg-rose-300' : 'bg-amber-300'} animate-pulse`}/></div><div className="min-w-0"><div className="font-mono text-[7px] uppercase tracking-[.14em] text-slate-500">LOCAL REVIEW SIGNAL · MANUAL</div><div className={`truncate font-mono text-[12px] font-black tracking-wide sm:text-sm ${signalTone}`}>{tradeSignal}</div><div className="line-clamp-1 font-mono text-[7px] leading-tight text-slate-400" title={signalReason}>{signalReason}</div></div></div>
+              <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-[#080e15] px-2 py-1" title={`Local checklist: ${localSignal} — ${localReason}`}><div className={`grid h-8 w-8 shrink-0 place-items-center rounded-full border ${displayedSignal === 'BUY' ? 'border-emerald-400/40 bg-emerald-400/10' : displayedSignal === 'CLOSE' ? 'border-rose-400/40 bg-rose-400/10' : 'border-amber-400/30 bg-amber-400/5'}`}><span className={`h-2.5 w-2.5 rounded-full ${displayedSignal === 'BUY' ? 'bg-emerald-300' : displayedSignal === 'CLOSE' ? 'bg-rose-300' : 'bg-amber-300'} animate-pulse`}/></div><div className="min-w-0"><div className="font-mono text-[7px] uppercase tracking-[.14em] text-slate-500">SWARM SIGNAL · {stabilityPct >= 100 ? 'CONFIRMED' : 'FORMING'} {stabilityPct}%</div><div className={`truncate font-mono text-[12px] font-black tracking-wide sm:text-sm ${signalTone}`}>{displayedSignal} <span className="text-[8px] font-bold text-slate-400">{swarm.candidate.confidence}%</span></div><div className="line-clamp-1 font-mono text-[7px] leading-tight text-slate-400" title={signalReason}>{signalReason}</div><div className="mt-0.5 h-0.5 w-full overflow-hidden rounded bg-slate-800"><div className="h-full bg-cyan-300/70 transition-[width] duration-500" style={{ width: `${stabilityPct}%` }}/></div><div className="mt-0.5 truncate font-mono text-[6px] text-slate-600" title={voteSummary}>{swarmStatus} · {swarm.candidate.agentCount} agents · {swarm.candidate.risk} RISK</div></div></div>
               <div className="grid min-w-0 grid-cols-2 gap-1"><label className="min-w-0 rounded-lg border border-slate-800 bg-[#080e15] px-1.5 py-1"><span className="block truncate font-mono text-[7px] uppercase tracking-wider text-slate-500">Growth rate · quote</span><select aria-label="Growth rate" value={growthRate} onChange={e => setGrowthRate(Number(e.target.value))} className="mt-0.5 h-6 w-full bg-transparent font-mono text-[10px] font-bold text-cyan-100 outline-none">{growthRateOptions.map(option => <option key={option.value} value={option.value} className="bg-slate-900">{(option.value * 100).toFixed(0)}%</option>)}</select></label><label className="min-w-0 rounded-lg border border-slate-800 bg-[#080e15] px-1.5 py-1"><span className="block truncate font-mono text-[7px] uppercase tracking-wider text-slate-500">Stake · USD</span><Input aria-label="Stake USD" type="number" min="0.35" step="0.01" value={stake} onChange={e => onStakeChange(e.target.value)} onKeyDown={e => { if (['e', 'E', '+', '-'].includes(e.key)) e.preventDefault(); }} className="h-6 border-0 bg-transparent p-0 font-mono text-[10px] font-bold text-slate-100 focus-visible:ring-0"/></label><div className="col-span-2 flex items-center justify-between gap-1 px-1 font-mono text-[7px] text-slate-500"><span>MAX PAYOUT</span><span className="text-slate-200">{proposal ? `${fmt(proposal.maxPayout, 2)} USD` : '—'}</span></div></div>
               <Button disabled={activePosition ? (!connected || closing || !activePosition.is_valid_to_sell) : (!connected || !proposal || buying || !authenticated)} onClick={activePosition ? closePosition : onBuy} className={`col-span-2 h-8 border px-2 font-mono text-[9px] font-bold tracking-wider ${activePosition ? 'border-rose-300/35 bg-rose-500/10 text-rose-100 hover:bg-rose-500/20' : 'border-emerald-300/25 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'}`}>{activePosition ? closing ? 'SELLING…' : 'SELL / CLOSE CONTRACT' : buying ? 'BUYING…' : 'REVIEW & BUY'}</Button>
             </section>
@@ -534,16 +668,18 @@ export function AgentWorkstation({
           </div>
         </div>
 
-        <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">Signals are manual review only · no outcome guaranteed</span></footer>
+        <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">Shared agent analysis · no outcome guaranteed</span></footer>
         </>) : (
           <>
             <section className="auto-status shrink-0 rounded-lg border border-cyan-400/20 bg-[#08111b] px-2 py-1.5">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[9px]">
-                <span className={`font-bold tracking-wider ${signalTone}`}>{autoRunning ? 'AUTO' : 'MANUAL'} · {tradeSignal}</span>
+                <span className={`font-bold tracking-wider ${signalTone}`}>{autoRunning ? 'SWARM' : 'MANUAL'} · {displayedSignal} <span className="text-slate-500">{stabilityPct}%/5s</span></span>
+                <span className="text-slate-500">PHASE <span className="text-cyan-200">{autoPhase}</span></span>
                 <span className="text-slate-500">VOL <span className="text-violet-200">{fmt(analytics.vol, 4)}%</span></span>
-                <span className="text-slate-500">RATE <span className="text-cyan-200">{((autoRunning ? autoGrowthRate : growthRate) * 100).toFixed(0)}%</span></span>
+                <span className="text-slate-500">RATE <span className="text-cyan-200">{(growthRate * 100).toFixed(0)}%</span></span>
                 <span className="text-slate-500">STAKE <span className="text-slate-100">${autoRunning ? autoStake : stake}</span></span>
                 <span className="text-slate-500">TRADES <span className="text-slate-100">{autoTrades}/{autoMaxTrades}</span></span>
+                <span className="text-slate-500">{swarmStatus} <span className="text-slate-100">{swarm.candidate.agentCount}A</span></span>
                 <span className="text-slate-500">GAP <span className={barrierWarning ? 'text-rose-300' : 'text-slate-100'}>{fmt(minGap, 5)}</span></span>
                 <span className="text-slate-500">SPOT <span className="text-slate-100">{fmt(spot, 5)}</span></span>
                 {activePosition ? <span className="text-rose-200">OPEN #{activePosition.contract_id} · {activePosition.is_valid_to_sell ? 'SELLABLE' : 'WAITING'}</span> : null}
@@ -566,7 +702,7 @@ export function AgentWorkstation({
                 <MiniStat label="BARRIER" value={barrierWarning ? 'REVIEW' : fmt(minGap, 4)} icon={<Gauge className="h-2.5 w-2.5 text-amber-300"/>}/>
               </div>
             </section>
-            <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">{autoRunning ? 'Auto executing · keep this tab open' : 'Chart focus · panels hidden'}</span></footer>
+            <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">{autoRunning ? 'Agent swarm executing · keep this tab open' : 'Chart focus · panels hidden'}</span></footer>
           </>
         )}
       </div>
@@ -577,7 +713,7 @@ export function AgentWorkstation({
           <div className="mt-3 grid gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/[.04] p-2.5 sm:grid-cols-2">
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Auto stake · USD</span><Input type="number" min="0.35" step="0.01" value={autoStake} onChange={e => setAutoStake(Math.max(0.35, Number(e.target.value) || 0.35))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Max trades per run</span><Input type="number" min="1" max="100" step="1" value={autoMaxTrades} onChange={e => setAutoMaxTrades(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
-            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO trades the local signal for you: buys on BUY CANDIDATE, closes on CLOSE REVIEW, and picks the growth rate from live volatility. Stop leaves any open contract untouched. Real funds — use a demo account first.</p>
+            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Five specialists and the Master exchange findings, then a signal must agree for 5 seconds before the client buys or sells. Growth rate updates automatically from the live consensus. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
           </div>
           <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
           <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>
