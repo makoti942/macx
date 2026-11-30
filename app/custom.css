@@ -183,9 +183,30 @@
 .agent-shell { min-height: 0; }
 .station-main { min-height: 0; }
 .agent-orbit {
-  width: min(100%, 39vh, 430px);
+  width: min(100%, 48vh, 500px);
   aspect-ratio: 1;
 }
+.station-data-bus {
+  display: grid;
+  grid-template-columns: 66px repeat(5, minmax(0, 1fr));
+  align-items: stretch;
+  min-height: 42px;
+  max-height: 48px;
+  gap: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(34,211,238,.12);
+  border-radius: 8px;
+  background: linear-gradient(90deg, rgba(8,17,27,.98), rgba(8,21,30,.94));
+  padding: 3px 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.station-bus-heading { display: flex; align-items: center; gap: 3px; color: #67e8f9; font-size: 7px; font-weight: 800; letter-spacing: .08em; }
+.bus-live-dot { width: 5px; height: 5px; flex: 0 0 auto; border-radius: 999px; background: #64748b; }
+.bus-live-dot.is-live { background: #34d399; box-shadow: 0 0 8px rgba(52,211,153,.8); animation: agent-pulse 1.5s infinite; }
+.station-bus-item { min-width: 0; overflow: hidden; border-left: 1px solid rgba(34,211,238,.1); padding-left: 5px; }
+.station-bus-route { display: flex; gap: 4px; align-items: center; overflow: hidden; color: #cbd5e1; font-size: 7px; font-weight: 800; }
+.station-bus-message { overflow: hidden; color: #64748b; font-size: 7px; line-height: 1.25; text-overflow: ellipsis; white-space: nowrap; }
+.station-bus-empty { grid-column: 2 / -1; align-self: center; color: #64748b; font-size: 8px; }
 .orbit-grid {
   opacity: .55;
   background-image: linear-gradient(rgba(34,211,238,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(34,211,238,.025) 1px, transparent 1px);
@@ -235,26 +256,30 @@
   .agent-shell { gap: 4px; }
   .station-main {
     grid-template-columns: minmax(0, 1fr) !important;
-    grid-template-rows: minmax(164px, .72fr) minmax(260px, 1fr);
+    grid-template-rows: minmax(145px, .52fr) minmax(310px, 1.3fr);
     gap: 4px;
   }
-  .agent-orbit { width: min(82%, 27vh, 300px); }
+  .agent-orbit { width: min(82%, 24vh, 280px); }
   .agent-robot { width: 42px; height: 42px; }
   .master-core { width: 70px; height: 70px; }
   .station-side {
-    grid-template-rows: auto minmax(90px, 1fr) minmax(66px, .7fr) !important;
+    grid-template-rows: auto minmax(0, 1fr) minmax(60px, .28fr) !important;
     gap: 4px;
   }
+  .station-data-bus { grid-template-columns: 54px repeat(5,minmax(0,1fr)); min-height: 36px; max-height: 42px; gap: 2px; padding: 2px 3px; }
+  .station-bus-message { font-size: 6px; }
+  .station-bus-route { font-size: 6px; gap: 2px; }
   .metric-extra { display: none; }
 }
 @media (max-width: 380px) {
   .station-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .station-main { grid-template-rows: minmax(150px,.65fr) minmax(260px,1fr); }
+  .station-main { grid-template-rows: minmax(132px,.48fr) minmax(300px,1.25fr); }
   .signal-panel { grid-template-columns: minmax(0,1fr) minmax(100px,.8fr); }
   .agent-orbit { width: min(76%, 25vh, 270px); }
 }
 @media (max-height: 720px) and (min-width: 701px) {
-  .agent-orbit { width: min(100%, 34vh, 380px); }
+  .agent-orbit { width: min(100%, 40vh, 420px); }
+  .station-data-bus { min-height: 36px; max-height: 40px; }
   .station-metrics > div { padding-top: 3px; padding-bottom: 3px; }
 }
 @media (prefers-reduced-motion: reduce) {
