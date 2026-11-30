@@ -23,13 +23,16 @@ const fromFavorites = (symbols: ActiveSymbol[]): ActiveSymbol | undefined => {
 
 /**
  * Picks an open default symbol. Explicit URL preferences and chart favorites
- * remain respected; otherwise choose an available random-index market before
- * falling back to the formerly hard-coded Volatility 100 (1s).
+ * remain respected, except for the old auto-written 1HZ100V preference. Earlier
+ * versions wrote that fallback into the URL, making it look like a user choice
+ * and preventing the new default from taking effect on subsequent visits.
  */
 export function pickDefaultSymbol(symbols: ActiveSymbol[], preferredSymbol?: string): ActiveSymbol {
   if (!symbols.length) throw new Error('No active symbols available');
 
-  if (preferredSymbol) {
+  // 1HZ100V was the old hard-coded default and was automatically written to
+  // the URL. Ignore it as a preference so existing users are not pinned to it.
+  if (preferredSymbol && preferredSymbol !== DEFAULT_SYMBOL) {
     const preferred = symbols.find(symbol => symbol.underlying_symbol === preferredSymbol && isOpen(symbol));
     if (preferred) return preferred;
   }
