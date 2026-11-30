@@ -19,9 +19,9 @@ export interface ClosedPosition {
 }
 
 interface ProfitTableResponse {
-  profit_table: {
-    count: number;
-    transactions: ClosedPosition[];
+  profit_table?: {
+    count?: number;
+    transactions?: ClosedPosition[];
   };
 }
 
@@ -32,11 +32,17 @@ export function useClosedPositions(
 ) {
   const [positions, setPositions] = useState<ClosedPosition[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetch = useCallback(async () => {
-    if (!ws || !isConnected || !isAuthenticated) return;
+    if (!ws || !isConnected || !isAuthenticated) {
+      setPositions([]);
+      setError(null);
+      return;
+    }
 
     setIsLoading(true);
+    setError(null);
     try {
       const response = await ws.send<ProfitTableResponse>({
         profit_table: 1,
@@ -45,16 +51,16 @@ export function useClosedPositions(
         limit: 50,
       });
       setPositions(response.profit_table?.transactions ?? []);
-    } catch {
-      // silent — table simply stays empty on error
+    } catch (fetchError) {
+      setError(fetchError instanceof Error ? fetchError.message : 'Could not load closed trade history.');
     } finally {
       setIsLoading(false);
     }
   }, [ws, isConnected, isAuthenticated]);
 
   useEffect(() => {
-    fetch();
+    void fetch();
   }, [fetch]);
 
-  return { positions, isLoading, refresh: fetch };
+  return { positions, isLoading, error, refresh: fetch };
 }
