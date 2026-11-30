@@ -30,13 +30,9 @@ interface UseDerivWSReturn {
 }
 
 /**
- * Hook to manage a DerivWS connection.
- *
- * Reconnect behaviour:
- * - public → authenticated (url undefined → defined): full reconnect
- * - authenticated → public (url defined → undefined): full reconnect (logout)
- * - account switch (accountId changes): full reconnect
- * - OTP refresh (url changes, same accountId): updateUrl() only — live socket untouched
+ * Hook to manage a DerivWS connection. Authenticated tabs get a visibility
+ * recovery path as browsers can suspend WebSockets while backgrounded: when the
+ * user returns, promptly obtain a fresh single-use OTP and reconnect if needed.
  */
 export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   const { url, accountId, refreshUrl } = options ?? {};
@@ -64,7 +60,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
 
     const instance = new DerivWS(url, refreshUrl);
     wsRef.current = instance;
-    listenersRef.current.forEach((l) => l());
+    listenersRef.current.forEach((listener) => listener());
 
     const unsubscribeState = instance.onConnectionStateChange((connected) => {
       if (!disposed) {
@@ -78,9 +74,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
     });
 
     instance.connect().catch((err) => {
-      if (!disposed) {
-        setError(err instanceof Error ? err.message : 'Connection failed');
-      }
+      if (!disposed) setError(err instanceof Error ? err.message : 'Connection failed');
     });
 
     const listeners = listenersRef.current;
@@ -92,7 +86,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
       unsubscribeExhausted();
       instance.disconnect();
       wsRef.current = null;
-      listeners.forEach((l) => l());
+      listeners.forEach((listener) => listener());
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reconnectKey]);
@@ -103,17 +97,56 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   }, [refreshUrl]);
 
   // When the OTP URL changes for the same account, update the live instance.
-  // A healthy socket keeps running; a dead/exhausted one restarts immediately
-  // with the new OTP instead of waiting for the next backoff tick.
   useEffect(() => {
     const instance = wsRef.current;
     if (!url || !instance) return;
     instance.updateUrl(url);
     setIsExhausted(false);
-    if (!instance.isConnected && !instance.isConnectingNow) {
-      instance.reconnectNow();
-    }
+    if (!instance.isConnected && !instance.isConnectingNow) instance.reconnectNow();
   }, [url]);
+
+  // Browsers may freeze timers and close idle sockets in background tabs. On
+  // visibility return, refresh the OTP even if the hidden duration was short,
+  // but preserve a healthy connection without forcing a socket replacement.
+  useEffect(() => {
+    if (!isAuthenticated || !refreshUrl) return;
+    let disposed = false;
+    let refreshing = false;
+
+    const recoverVisibleSocket = async () => {
+      if (disposed || refreshing || document.visibilityState !== 'visible') return;
+      const instance = wsRef.current;
+      if (!instance) return;
+      if (instance.isConnected && !isExhausted) return;
+
+      refreshing = true;
+      try {
+        const freshUrl = await refreshUrl();
+        if (disposed || !freshUrl) return;
+        instance.updateUrl(freshUrl);
+        setIsExhausted(false);
+        if (!instance.isConnected && !instance.isConnectingNow) instance.reconnectNow();
+        setError(null);
+      } catch (err) {
+        if (!disposed) setError(err instanceof Error ? err.message : 'Could not refresh the Deriv session. Retrying…');
+      } finally {
+        refreshing = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void recoverVisibleSocket();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const retryTimer = window.setInterval(() => {
+      if (!wsRef.current?.isConnected) void recoverVisibleSocket();
+    }, 15_000);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(retryTimer);
+    };
+  }, [isAuthenticated, refreshUrl, isExhausted]);
 
   const ws = useSyncExternalStore(subscribe, getSnapshot, () => null);
 
