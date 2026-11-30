@@ -212,7 +212,7 @@ export function AgentWorkstation({
     market: marketName,
     pipSize,
     sampleTicks: analytics.data.length,
-    latestPrices: analytics.data.slice(-12),
+    latestPrices: analytics.data.slice(-50),
     spot,
     highBarrier: Number.isFinite(high) ? high : null,
     lowBarrier: Number.isFinite(low) ? low : null,
@@ -558,9 +558,10 @@ export function AgentWorkstation({
       ? Object.fromEntries(agentSpecs.filter(a => a.id !== 'master').map(a => [a.title, analysisResults[a.id]?.slice(0, 700) || 'No external report received yet.']))
       : undefined;
     const context = JSON.stringify({
-      market: marketName, symbol: symbol?.underlying_symbol, observedFinding: readings[selectedAgent.id as keyof typeof readings].finding,
+      selectedVolatility: marketName, market: marketName, symbol: symbol?.underlying_symbol, observedFinding: readings[selectedAgent.id as keyof typeof readings].finding,
+      tickWindowNote: 'Last 50 live ticks of the selected volatility, oldest to newest; refreshes on every Deriv tick.',
       localMetrics: {
-        sampleTicks: analytics.data.length, latestPrices: analytics.data.slice(-40), realizedVolatilityPercent: analytics.vol,
+        sampleTicks: analytics.data.length, latestPrices: analytics.data.slice(-50), realizedVolatilityPercent: analytics.vol,
         volatilityRatioVsSessionBaseline: volatilityRatio,
         allowedGrowthRates: growthRateOptionsNum, currentGrowthRate: growthRate,
         macd: analytics.macd, macdSignal: analytics.macdSignal, rsi14: analytics.rsi14,
@@ -718,7 +719,7 @@ export function AgentWorkstation({
           <div className="mt-3 grid gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/[.04] p-2.5 sm:grid-cols-2">
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Auto stake · USD</span><Input type="number" min="0.35" step="0.01" value={autoStake} onChange={e => setAutoStake(Math.max(0.35, Number(e.target.value) || 0.35))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Max trades per run</span><Input type="number" min="1" max="100" step="1" value={autoMaxTrades} onChange={e => setAutoMaxTrades(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
-            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Six specialists and the Master exchange findings, then a signal must agree for 5 seconds before the client buys or sells. A dedicated volatility agent ranks the live quote options; the growth rate updates automatically when the regime changes. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
+            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Every agent receives the selected volatility's last 50 live ticks plus the updating snapshot. Six specialists and the Master exchange findings, then a signal must agree for 5 seconds before the client buys or sells. A dedicated volatility agent ranks the live quote options; the growth rate updates automatically when the regime changes. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
           </div>
           <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
           <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>
