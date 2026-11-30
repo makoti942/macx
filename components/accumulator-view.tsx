@@ -16,6 +16,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useIsMobile } from '@/hooks/use-is-mobile';
 import { useContractMarkers } from '@/hooks/use-contract-markers';
 import { TradeControls } from './trade-controls';
+import { AgentWorkstation } from './agent-workstation';
 import { ConfigurableAccumulatorControls, ConfigurableBuyButton } from './configurable-accumulator-controls';
 import type { ChartBarrier } from '@/components/custom/smart-chart';
 import type {
@@ -215,10 +216,13 @@ export function AccumulatorView({
   const { localize, locale } = useAppTranslations();
   const isMobile = useIsMobile();
   const chartHidden = appConfig?.chart?.hidden ?? false;
+  // The live app is now the workstation regardless of any legacy no-code
+  // settings; the editor preview remains available in edit mode.
+  const stationMode = !editMode;
   // Pinning is a mobile affordance: on desktop the controls card grows to fit,
   // so the Buy button is never scroll-clipped and a viewport-wide bar under a
   // 400px column would look detached.
-  const pinBuy = !!appConfig?.buy?.pinned && isMobile;
+  const pinBuy = !stationMode && !!appConfig?.buy?.pinned && isMobile;
   // With Buy unpinned the footer still has to sit at the end of the mobile
   // column — and a `fixed` footer makes that column reserve clearance for it.
   // That reservation was a guess (`pb-28`, 112px) for a footer that measures
@@ -234,7 +238,7 @@ export function AccumulatorView({
   // keeps Buy scrolling in the column, while its footer becomes the opaque
   // bordered band. A footer that moved after a redeploy is expected here, not a
   // regression.
-  const inFlowFooter = !!appConfig && isMobile;
+  const inFlowFooter = !stationMode && !!appConfig && isMobile;
   const contractMarkers = useContractMarkers(
     openPositions,
     activeSymbol?.underlying_symbol,
@@ -345,7 +349,7 @@ export function AccumulatorView({
           )}
         </div>
       ) : (
-        <div className="relative max-lg:h-[50dvh] lg:h-[min(33.6rem,66vh)] lg:min-h-[384px]">
+        <div className={stationMode ? 'relative h-[250px] min-h-0 sm:h-[320px]' : 'relative max-lg:h-[50dvh] lg:h-[min(33.6rem,66vh)] lg:min-h-[384px]'}>
           <div className={`h-full ${editMode ? 'pointer-events-none select-none' : ''}`}>
             {chartData ? (
               <AccumulatorChart
@@ -396,10 +400,11 @@ export function AccumulatorView({
       contractMarkers,
       rearrangeMode,
       localize,
+      stationMode,
     ]
   );
 
-  if (error) {
+  if (error && !stationMode) {
     return (
       <main className="flex flex-col bg-background items-center justify-center px-4 min-h-dvh">
         <Card className="max-w-md w-full">
@@ -453,7 +458,7 @@ export function AccumulatorView({
   return (
     <main
       className={`flex flex-col max-lg:h-dvh lg:overflow-visible ${
-        editMode ? 'bg-muted/50' : 'bg-background'
+        stationMode ? 'dark bg-[#060a10] text-slate-100' : editMode ? 'bg-muted/50' : 'bg-background'
       }`}
     >
       {editMode ? (
@@ -470,7 +475,29 @@ export function AccumulatorView({
         headerEl
       )}
 
-      {appConfig ? (
+      {stationMode ? (
+        <AgentWorkstation
+          chart={chartBlock}
+          prices={prices}
+          pipSize={pipSize}
+          symbol={activeSymbol}
+          symbols={symbols}
+          onSymbolChange={selectSymbol}
+          connected={isConnected}
+          loading={isLoading}
+          error={error}
+          stake={stake}
+          onStakeChange={setStake}
+          growthRate={growthRate}
+          proposal={proposal}
+          activePosition={activeAccuPosition}
+          onBuy={handleBuy}
+          onClose={sellContract}
+          buying={isBuying}
+          closing={sellingId === activeAccuPosition?.contract_id}
+          authenticated={authState === 'authenticated'}
+        />
+      ) : appConfig ? (
         isMobile ? (
           /* No-code mobile layout: a single, reorderable column of blocks. The
              chart + symbol dropdown is one block (chartSlot); controls follow

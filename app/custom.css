@@ -88,6 +88,47 @@
   z-index: 0;
 }
 
+.agent-station {
+  color-scheme: dark;
+  background:
+    radial-gradient(ellipse at 52% -18%, rgba(8, 145, 178, 0.09), transparent 47%),
+    #060a10;
+  font-variant-numeric: tabular-nums;
+}
+.agent-pulse {
+  box-shadow: 0 0 10px rgba(52, 211, 153, .8);
+  animation: agent-pulse 1.8s ease-in-out infinite;
+}
+.agent-card {
+  animation: agent-arrive .32s ease-out both;
+  animation-delay: var(--agent-delay, 0ms);
+}
+.telemetry-node {
+  animation: telemetry-breathe 2.6s ease-in-out infinite;
+}
+.telemetry-packet {
+  animation: telemetry-travel 4.8s linear infinite;
+}
+@keyframes agent-pulse {
+  50% { opacity: .45; box-shadow: 0 0 3px rgba(52, 211, 153, .35); }
+}
+@keyframes agent-arrive {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes telemetry-breathe {
+  50% { border-color: rgba(103, 232, 249, .4); box-shadow: 0 0 10px rgba(34, 211, 238, .08); }
+}
+@keyframes telemetry-travel {
+  0% { left: 4%; opacity: 0; }
+  8% { opacity: 1; }
+  92% { opacity: 1; }
+  100% { left: 94%; opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-pulse, .agent-card, .telemetry-node, .telemetry-packet { animation: none; }
+}
+
 /* No-code "Hide chart": the chart is fully unmounted and replaced by a
    standalone <SymbolSelector> (a plain Quill Select), so no SmartCharts-specific
    styling is needed for the hidden state. */
