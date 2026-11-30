@@ -4,7 +4,7 @@ A self-hosted accumulator options trading app built on the Deriv WebSocket API. 
 
 ## Prerequisites
 
-- Node.js 18.18 or later
+- Node.js 18.18 or later.
 
 ## Step 1: Register Your App ID
 
