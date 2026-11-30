@@ -69,6 +69,7 @@ export function LiveAccumulator({
       isConnected={trading.isConnected}
       isLoading={trading.isLoading}
       error={trading.error}
+      ws={trading.ws}
       symbols={trading.symbols}
       activeSymbol={trading.activeSymbol}
       selectSymbol={trading.selectSymbol}

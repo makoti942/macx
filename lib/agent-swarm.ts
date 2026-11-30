@@ -299,9 +299,17 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
   let confidence = hasConsensus ? Math.round(share(action) * 100) : 0;
 
   if (snapshot.hasPosition) {
+    const closeVotes = directional.filter(finding => finding.action === 'CLOSE');
+    const strongClose = closeVotes.some(finding => finding.confidence >= 75);
     if (hasConsensus && share('CLOSE') >= 0.4 && share('CLOSE') >= share('WAIT')) {
       action = 'CLOSE';
       confidence = Math.round(share('CLOSE') * 100);
+    } else if (strongClose) {
+      // One high-conviction exit (persistent downtrend or a risk agent) is
+      // enough to leave an accumulator; waiting for a second vote let losing
+      // contracts run to the barrier.
+      action = 'CLOSE';
+      confidence = Math.max(...closeVotes.map(finding => Math.round(clamp(finding.confidence, 0, 100))));
     }
   } else if (hasConsensus && share('BUY') >= 0.4 && share('BUY') > share('WAIT')) {
     action = 'BUY';

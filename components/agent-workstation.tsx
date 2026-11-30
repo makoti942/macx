@@ -9,10 +9,11 @@ import {
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
-import type { ActiveSymbol } from '@deriv/core';
+import type { ActiveSymbol, DerivWS } from '@deriv/core';
 import type { GrowthRate, OpenPosition } from '../lib/types';
 import type { AccumulatorProposalInfo } from '../hooks/use-accumulator-proposal';
 import { useAgentSwarm, SIGNAL_STABLE_MS } from '../hooks/use-agent-swarm';
+import { useVolatilityScout } from '../hooks/use-volatility-scout';
 import type { AgentCallInput, SwarmAgentSpec } from '../hooks/use-agent-swarm';
 import type { SwarmAgentId, SwarmSnapshot } from '../lib/agent-swarm';
 import { getSymbolDisplayName } from '../lib/active-symbols-display-names';
@@ -42,6 +43,12 @@ const orbitPositions: Record<string, { left: number; top: number }> = {
   entry: { left: 12, top: 65 },
 };
 const EMPTY_PRICES: number[] = [];
+/** Hard risk exits for an open accumulator, independent of the swarm vote. */
+const MAX_HOLD_MS = 60_000;
+const PROFIT_TARGET_PCT = 60;
+const STOP_LOSS_PCT = 50;
+/** Broker messages that mean the contract already closed, not that we failed. */
+const SETTLEMENT_ERROR = /not sellable|expired|already sold|sold|not found|no longer|lost|settled/i;
 
 type SavedModel = { provider: string; model: string; key: string };
 type AgentModelMap = Record<string, string>;
@@ -58,7 +65,7 @@ function fmt(value: number | null, digits = 4) {
   return value === null || !Number.isFinite(value) ? '—' : value.toFixed(digits);
 }
 export function AgentWorkstation({
-  chart, prices = EMPTY_PRICES, pipSize = 2, symbol, symbols, onSymbolChange, connected, loading, error,
+  chart, prices = EMPTY_PRICES, pipSize = 2, symbol, symbols, onSymbolChange, ws = null, connected, loading, error,
   stake, onStakeChange, growthRate, setGrowthRate, growthRateOptions, proposal, activePosition, onBuy, onClose,
   buying, closing, authenticated, buyError, sellError, clearTradingError,
 }: {
@@ -68,6 +75,7 @@ export function AgentWorkstation({
   symbol?: ActiveSymbol | null;
   symbols: ActiveSymbol[];
   onSymbolChange: (symbol: string) => void;
+  ws?: DerivWS | null;
   connected: boolean;
   loading: boolean;
   error?: string | null;
@@ -124,6 +132,8 @@ export function AgentWorkstation({
   const failureRef = useRef(0);
   const retryAtRef = useRef(0);
   const volHistoryRef = useRef<number[]>([]);
+  const activeSymbolRef = useRef(symbol);
+  activeSymbolRef.current = symbol;
 
   useEffect(() => {
     try {
@@ -386,6 +396,23 @@ export function AgentWorkstation({
     pushEvent('Auto', message);
   };
 
+  // ── Volatility auto-switch ────────────────────────────────────────────────
+  // The scout samples other accumulator markets and reports the strongest one.
+  // Switching is allowed only between trades, never while a contract is open.
+  const scout = useVolatilityScout({
+    ws,
+    isConnected: connected,
+    enabled: autoRunning,
+    activeSymbol: symbol ?? null,
+    symbols,
+    canSwitch: () => autoRunning && !activePosition && !pendingRef.current,
+    onSwitch: nextSymbol => {
+      if (!autoRunning || activeSymbolRef.current?.underlying_symbol === nextSymbol) return;
+      pushAutoLog(`Volatility scout switched market to ${nextSymbol} — stronger live movement than ${activeSymbolRef.current?.underlying_symbol ?? 'current'}.`);
+      onSymbolChange(nextSymbol);
+    },
+  });
+
   // Rolling volatility baseline feeds the shared growth-rate decision.
   useEffect(() => {
     if (!autoRunning || analytics.vol === null || !Number.isFinite(analytics.vol)) return;
@@ -421,13 +448,27 @@ export function AgentWorkstation({
   // Trade errors are visible, but a single broker rejection does not end the run.
   useEffect(() => {
     const message = buyError || sellError;
-    if (message) toast.error('Trade failed', { description: message });
+    if (!message) return;
+    if (sellError && SETTLEMENT_ERROR.test(sellError)) {
+      toast.info('Contract settled by broker', { description: message });
+    } else {
+      toast.error('Trade failed', { description: message });
+    }
   }, [buyError, sellError]);
 
   useEffect(() => {
     if (!autoRunning) return;
     const message = buyError || sellError;
     if (!message) return;
+    // A sell rejected because the contract already expired/lost/settled is a
+    // normal broker outcome, not a failed order — do not count it as a failure.
+    if (sellError && SETTLEMENT_ERROR.test(sellError)) {
+      pendingRef.current = false;
+      swarm.releaseDecision();
+      pushAutoLog(`Contract settled at the broker (${message}). Watching for the next signal.`);
+      clearTradingError?.();
+      return;
+    }
     pendingRef.current = false;
     swarm.releaseDecision();
     failureRef.current += 1;
@@ -489,13 +530,27 @@ export function AgentWorkstation({
             : `Detected open contract #${activePosition.contract_id}. Waiting for a CLOSE decision.`);
           return;
         }
+        // Hard risk exits fire regardless of the swarm vote: cap how long a
+        // contract can run, bank a strong gain, and cut a deep loss before the
+        // barrier takes the whole stake.
+        const heldMs = Math.max(0, (Date.now() / 1000 - activePosition.date_start) * 1000);
+        const profitPct = Number(activePosition.profit_percentage);
+        const bid = Number(activePosition.bid_price);
+        const buy = Number(activePosition.buy_price);
+        const timedOut = heldMs >= MAX_HOLD_MS;
+        const takeProfit = Number.isFinite(profitPct) && profitPct >= PROFIT_TARGET_PCT;
+        const stopLoss = buy > 0 && bid > 0 && bid <= buy * (1 - STOP_LOSS_PCT / 100);
+        const riskExit = Boolean(activePosition.is_valid_to_sell) && (timedOut || takeProfit || stopLoss);
+
         // Deriv rejects sells before is_valid_to_sell; wait for the server flag.
-        if (!activePosition.is_valid_to_sell || action !== 'CLOSE') return;
+        if (!riskExit && (!activePosition.is_valid_to_sell || action !== 'CLOSE')) return;
         pendingRef.current = true;
         pendingSinceRef.current = now;
         setAutoPhase('WAITING_FOR_EXIT');
         failureRef.current = 0;
-        pushAutoLog(`Stable CLOSE signal (${confidence}%) → selling contract #${activePosition.contract_id}.`);
+        pushAutoLog(riskExit
+          ? `${timedOut ? 'Max hold reached' : takeProfit ? 'Profit target reached' : 'Stop-loss hit'} (${Number.isFinite(profitPct) ? `${profitPct.toFixed(1)}%` : 'n/a'}) → selling contract #${activePosition.contract_id}.`
+          : `Stable CLOSE signal (${confidence}%) → selling contract #${activePosition.contract_id}.`);
         onClose(activePosition.contract_id, activePosition.bid_price);
         swarm.releaseDecision();
         return;
@@ -506,6 +561,15 @@ export function AgentWorkstation({
         setAutoPhase('IDLE');
         retryAtRef.current = now + 6_000;
         pushAutoLog(wasExit ? 'Exit confirmed. Waiting before the next entry.' : 'Entry did not confirm. Cooling down before retry.');
+        return;
+      }
+
+      // The contract disappeared while we were watching it: the broker closed
+      // it (win, loss, or barrier). Log it and cool down instead of stalling.
+      if (autoPhase === 'IN_POSITION') {
+        setAutoPhase('IDLE');
+        retryAtRef.current = now + 6_000;
+        pushAutoLog('Contract closed at the broker. Cooling down before the next entry.');
         return;
       }
 
@@ -767,6 +831,7 @@ export function AgentWorkstation({
                 <span className="text-slate-500">TRADES <span className="text-slate-100">{autoTrades}/{autoMaxTrades}</span></span>
                 <span className="text-slate-500">{swarmStatus} <span className="text-slate-100">{swarm.candidate.agentCount}A</span></span>
                 <span className="min-w-0 truncate text-slate-500" title={swarm.candidate.gate}>GATE <span className="text-cyan-200">{swarm.candidate.gate}</span></span>
+                <span className="text-slate-500">SCOUT <span className="text-violet-200">{scout.best ? `${scout.best.symbol} ${scout.best.volPercent.toFixed(3)}%` : '—'}</span></span>
                 <span className="text-slate-500">GAP <span className={barrierWarning ? 'text-rose-300' : 'text-slate-100'}>{fmt(minGap, 5)}</span></span>
                 <span className="text-slate-500">SPOT <span className="text-slate-100">{fmt(spot, 5)}</span></span>
                 {activePosition ? <span className="text-rose-200">OPEN #{activePosition.contract_id} · {activePosition.is_valid_to_sell ? 'SELLABLE' : 'WAITING'}</span> : null}

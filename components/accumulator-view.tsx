@@ -24,6 +24,7 @@ import type {
   DerivAccount,
   ActiveSymbol,
   BuyResult,
+  DerivWS,
 } from '@deriv/core';
 import type { GrowthRate } from '../lib/types';
 import type { AccumulatorProposalInfo } from '../hooks/use-accumulator-proposal';
@@ -104,6 +105,8 @@ export interface AccumulatorViewProps {
   isConnected: boolean;
   isLoading: boolean;
   error: string | null;
+  /** Live socket — lets the agent workstation scout other volatility markets. */
+  ws?: DerivWS | null;
 
   // Market data
   symbols: ActiveSymbol[];
@@ -181,6 +184,7 @@ export function AccumulatorView({
   isConnected,
   isLoading,
   error,
+  ws,
   symbols,
   activeSymbol,
   selectSymbol,
@@ -495,6 +499,7 @@ export function AccumulatorView({
           symbol={activeSymbol}
           symbols={symbols}
           onSymbolChange={selectSymbol}
+          ws={ws}
           connected={isConnected}
           loading={isLoading}
           error={error}
