@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import type { DerivWS } from '@deriv/core';
 import { useAppTranslations } from '@/components/custom/i18n-provider';
 
@@ -15,7 +15,7 @@ interface SellResponse {
 }
 
 export interface UseSellContractReturn {
-  sellContract: (contractId: number, bidPrice: string) => Promise<void>;
+  sellContract: (contractId: number, bidPrice: string) => Promise<boolean>;
   sellingId: number | null;
   sellError: string | null;
   clearSellError: () => void;
@@ -28,12 +28,14 @@ export function useSellContract(
   const { localize } = useAppTranslations();
   const [sellingId, setSellingId] = useState<number | null>(null);
   const [sellError, setSellError] = useState<string | null>(null);
+  const sellingRef = useRef(false);
 
   const clearSellError = useCallback(() => setSellError(null), []);
 
   const sellContract = useCallback(
-    async (contractId: number, bidPrice: string) => {
-      if (!ws || !isConnected) return;
+    async (contractId: number, bidPrice: string): Promise<boolean> => {
+      if (!ws || !isConnected || sellingRef.current) return false;
+      sellingRef.current = true;
 
       setSellingId(contractId);
       setSellError(null);
@@ -43,10 +45,13 @@ export function useSellContract(
           sell: contractId,
           price: bidPrice,
         });
+        return true;
       } catch (err) {
         // Prefer API/Error message; localise only the app-authored fallback.
-        setSellError(err instanceof Error ? err.message : localize('Sell failed'));
+        setSellError(err instanceof Error && err.message.trim() ? err.message : localize('Sell failed. Please try again.'));
+        return false;
       } finally {
+        sellingRef.current = false;
         setSellingId(null);
       }
     },

@@ -1,12 +1,13 @@
 'use client';
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useRef } from 'react';
 import { useBuy } from '@deriv/core';
 import type {
   DerivWS,
   ActiveSymbol,
   Tick,
   BuyResult,
+  ProposalInfo,
 } from '@deriv/core';
 import { useBaseTrading } from '@/hooks/use-base-trading';
 import type { UseBaseTradingParams } from '@/hooks/use-base-trading';
@@ -65,6 +66,7 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     contracts,
     openPositions,
     closedPositions,
+    refreshOpenPositions,
     sellContract,
     sellingId,
     sellError,
@@ -74,6 +76,7 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
   const [growthRate, setGrowthRate] = useState<GrowthRate>(0.01);
   const [stake, setStake] = useState<string>('10');
   const [takeProfit, setTakeProfit] = useState<string>('');
+  const buyingQuoteRef = useRef(false);
 
   // Extract growth_rate_range from the ACCU contract in contracts_for response
   const growthRateOptions = useMemo(() => {
@@ -91,7 +94,9 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     useBuy(tradingWs, tradingIsConnected);
 
   const proposalParams: AccumulatorProposalParams | null = useMemo(() => {
-    if (isBuying || !activeSymbol) return null;
+    // Keep the quote subscription alive while buying: tearing it down forces a
+    // forget/re-subscribe that can return AlreadySubscribed and kill quotes.
+    if (!activeSymbol) return null;
     const stakeNum = parseFloat(stake);
     if (!stakeNum || stakeNum <= 0) return null;
 
@@ -108,13 +113,45 @@ export function useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenti
     }
 
     return params;
-  }, [activeSymbol, stake, growthRate, takeProfit, isBuying]);
+  }, [activeSymbol, stake, growthRate, takeProfit]);
 
   const { proposal } = useAccumulatorProposal(tradingWs, tradingIsConnected, proposalParams);
 
   const buyContract = useCallback(async () => {
-    if (proposal) await buyWithProposal(proposal);
-  }, [proposal, buyWithProposal]);
+    if (buyingQuoteRef.current || !tradingWs || !tradingIsConnected || !proposal || !proposalParams) return;
+    buyingQuoteRef.current = true;
+    try {
+      // Streamed proposal ids are replaced on every tick and can be stale by
+      // the time a click arrives. Request a fresh one-shot quote at execution
+      // time; fall back to the streamed quote only if the refresh fails.
+      let quote: ProposalInfo = proposal;
+      try {
+        const fresh = await tradingWs.send<{ proposal?: { id?: string; ask_price?: number } }>({
+          proposal: 1,
+          amount: proposalParams.amount,
+          basis: 'stake',
+          contract_type: 'ACCU',
+          currency: proposalParams.currency,
+          underlying_symbol: proposalParams.symbol,
+          growth_rate: proposalParams.growthRate,
+          ...(proposalParams.takeProfit ? { limit_order: { take_profit: proposalParams.takeProfit } } : {}),
+        });
+        const askPrice = fresh.proposal?.ask_price;
+        if (typeof fresh.proposal?.id === 'string' && typeof askPrice === 'number' && Number.isFinite(askPrice)) {
+          quote = { ...proposal, id: fresh.proposal.id, askPrice };
+        }
+      } catch {
+        // Keep the streamed quote as a fallback.
+      }
+
+      const result = await buyWithProposal(quote);
+      // Deriv normally streams the new contract, but a missed POC push used to
+      // leave the UI on "Buy" with no way to sell. Fetch it explicitly.
+      if (result) await refreshOpenPositions(result.contractId);
+    } finally {
+      buyingQuoteRef.current = false;
+    }
+  }, [tradingWs, tradingIsConnected, proposal, proposalParams, buyWithProposal, refreshOpenPositions]);
 
   return {
     ws: tradingWs,

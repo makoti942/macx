@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity, ArrowDownRight, ArrowUpRight, Bot, BrainCircuit,
-  Check, ChevronDown, CircleDot, Gauge, LockKeyhole, Settings2,
-  ShieldAlert, Signal, Sparkles, Waves, X,
+  Check, ChevronDown, ChevronUp, CircleDot, Gauge, LockKeyhole, Play, Settings2,
+  ShieldAlert, Signal, Sparkles, Square, Waves, X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import type { ActiveSymbol } from '@deriv/core';
@@ -48,7 +49,7 @@ function fmt(value: number | null, digits = 4) {
 export function AgentWorkstation({
   chart, prices = EMPTY_PRICES, pipSize = 2, symbol, symbols, onSymbolChange, connected, loading, error,
   stake, onStakeChange, growthRate, setGrowthRate, growthRateOptions, proposal, activePosition, onBuy, onClose,
-  buying, closing, authenticated,
+  buying, closing, authenticated, buyError, sellError, clearTradingError,
 }: {
   chart: ReactNode;
   prices?: number[];
@@ -71,6 +72,9 @@ export function AgentWorkstation({
   buying: boolean;
   closing: boolean;
   authenticated: boolean;
+  buyError?: string | null;
+  sellError?: string | null;
+  clearTradingError?: () => void;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [provider, setProvider] = useState(providers[0]);
@@ -90,6 +94,26 @@ export function AgentWorkstation({
   const [dataBus, setDataBus] = useState<{ id: number; agent: string; status: string; message: string }[]>([]);
   const [aiCooldown, setAiCooldown] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState('master');
+
+  // ── Auto-pilot ─────────────────────────────────────────────────────────────
+  // The only manual control is Run / Stop. Stake and growth rate are derived
+  // automatically; the local review signal drives entries and exits.
+  const [autoRunning, setAutoRunning] = useState(false);
+  // Chart-first layout by default: the signal orbit and input panels are hidden
+  // behind the header toggle, and auto mode keeps them hidden.
+  const [panelsOpen, setPanelsOpen] = useState(false);
+  const [autoStake, setAutoStake] = useState(() => parseFloat(stake) || 1);
+  const [autoMaxTrades, setAutoMaxTrades] = useState(10);
+  const [autoTrades, setAutoTrades] = useState(0);
+  const [autoStopReason, setAutoStopReason] = useState('');
+  const [autoLog, setAutoLog] = useState<string[]>([]);
+  const lastActionRef = useRef(0);
+  const lastBuyRef = useRef(0);
+  const lastSellRef = useRef(0);
+  const lastRateChangeRef = useRef(0);
+  const buyPendingRef = useRef(false);
+  const sellPendingRef = useRef(false);
+  const volHistoryRef = useRef<number[]>([]);
 
   useEffect(() => {
     try {
@@ -206,6 +230,154 @@ export function AgentWorkstation({
               : 'Momentum indicators disagree or do not meet the checklist; wait for a new review.';
   const signalTone = tradeSignal === 'BUY CANDIDATE' ? 'text-emerald-300' : tradeSignal === 'CLOSE REVIEW' ? 'text-rose-300' : tradeSignal === 'HOLD / MONITOR' ? 'text-cyan-200' : 'text-amber-200';
 
+  // ── Auto volatility → growth rate ──────────────────────────────────────────
+  // Compare current realized variability with a rolling baseline of recent
+  // volatility samples. Higher volatility selects a lower growth rate (wider
+  // barriers); calm conditions allow a higher rate. Options always come from
+  // the live Deriv quote, so we never send an unsupported value.
+  useEffect(() => {
+    if (!autoRunning || analytics.vol === null || !Number.isFinite(analytics.vol)) return;
+    const history = volHistoryRef.current;
+    if (history[history.length - 1] === analytics.vol) return;
+    history.push(analytics.vol);
+    if (history.length > 120) history.shift();
+  }, [autoRunning, analytics.vol]);
+
+  const autoGrowthRate = useMemo<GrowthRate>(() => {
+    const options = growthRateOptions.map(option => option.value).filter(Number.isFinite).sort((a, b) => a - b);
+    if (!options.length) return growthRate;
+    const vol = analytics.vol;
+    if (vol === null || !Number.isFinite(vol)) return options[Math.floor(options.length / 2)];
+    const sorted = [...volHistoryRef.current].filter(Number.isFinite).sort((a, b) => a - b);
+    const baseline = sorted.length >= 8 ? sorted[Math.floor(sorted.length / 2)] : vol;
+    const ratio = baseline > 0 ? vol / baseline : 1;
+    const last = options.length - 1;
+    let index: number;
+    if (spikeFlag || ratio > 2.2) index = 0;
+    else if (ratio > 1.6) index = Math.round(last * 0.25);
+    else if (ratio > 1.05) index = Math.round(last * 0.5);
+    else if (ratio > 0.6) index = Math.round(last * 0.75);
+    else index = last;
+    return options[Math.max(0, Math.min(last, index))] as GrowthRate;
+  }, [analytics.vol, spikeFlag, growthRateOptions, growthRate]);
+
+  const pushAutoLog = (message: string) => {
+    setAutoLog(prev => [`${new Date().toLocaleTimeString()} · ${message}`, ...prev].slice(0, 6));
+    pushEvent('Auto', message);
+  };
+
+  // Apply the auto stake without requiring the user to touch the form.
+  useEffect(() => {
+    if (!autoRunning) return;
+    const current = parseFloat(stake);
+    if (!Number.isFinite(current) || Math.abs(current - autoStake) > 0.001) onStakeChange(String(autoStake));
+  }, [autoRunning, autoStake, stake, onStakeChange]);
+
+  // Change rate only between trades and with a cooldown: every change
+  // resubscribes the live proposal, so doing it per tick would break quotes.
+  useEffect(() => {
+    if (!autoRunning || activePosition) return;
+    const now = Date.now();
+    if (now - lastRateChangeRef.current < 20_000 || autoGrowthRate === growthRate) return;
+    lastRateChangeRef.current = now;
+    setGrowthRate(autoGrowthRate);
+    pushAutoLog(`Volatility auto-selected ${(autoGrowthRate * 100).toFixed(0)}% growth rate.`);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunning, activePosition, autoGrowthRate, growthRate, setGrowthRate]);
+
+  // Buy/sell errors used to be stored but never rendered in the live app.
+  useEffect(() => {
+    const message = buyError || sellError;
+    if (message) toast.error('Trade failed', { description: message });
+  }, [buyError, sellError]);
+
+  // A broker error stops the run instead of blindly retrying with real money.
+  useEffect(() => {
+    const message = buyError || sellError;
+    if (!autoRunning || !message) return;
+    setAutoRunning(false);
+    setAutoStopReason(message);
+    pushAutoLog(`Stopped after broker error: ${message}`);
+    clearTradingError?.();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunning, buyError, sellError, clearTradingError]);
+
+  // ── Auto execution loop ────────────────────────────────────────────────────
+  // Entries and exits come from the same local review signal shown to a human.
+  // Pending flags + throttles prevent duplicate orders while the socket echoes.
+  useEffect(() => {
+    if (!autoRunning) return;
+    const step = () => {
+      if (!connected || !authenticated || buying || closing) return;
+      if (activePosition) {
+        buyPendingRef.current = false;
+        // Deriv may reject an immediate sell (contract not yet valid to sell).
+        // Retry on later polls until the position is actually gone.
+        if (Date.now() - lastSellRef.current > 5_000) sellPendingRef.current = false;
+      } else {
+        if (Date.now() - lastBuyRef.current > 15_000) buyPendingRef.current = false;
+      }
+
+      if (autoTrades >= autoMaxTrades) {
+        setAutoRunning(false);
+        setAutoStopReason(`Session limit reached (${autoMaxTrades} trades).`);
+        pushAutoLog('Session trade limit reached — auto stopped.');
+        return;
+      }
+      const now = Date.now();
+      if (now - lastActionRef.current < 3_000) return;
+
+      if (activePosition) {
+        // Deriv rejects sells on contracts not yet valid to sell. Wait for the
+        // server flag instead of burning a broker error (which stops the run).
+        if (tradeSignal !== 'CLOSE REVIEW' || sellPendingRef.current || !activePosition.is_valid_to_sell) return;
+        lastActionRef.current = now;
+        lastSellRef.current = now;
+        sellPendingRef.current = true;
+        pushAutoLog(`Close signal → selling contract #${activePosition.contract_id}.`);
+        onClose(activePosition.contract_id, activePosition.bid_price);
+        return;
+      }
+      if (tradeSignal !== 'BUY CANDIDATE' || !proposal || buyPendingRef.current) return;
+      lastActionRef.current = now;
+      lastBuyRef.current = now;
+      buyPendingRef.current = true;
+      setAutoTrades(count => count + 1);
+      pushAutoLog(`Buy signal → buying ${symbol?.underlying_symbol ?? 'market'} at $${autoStake}.`);
+      onBuy();
+    };
+    step();
+    const timer = window.setInterval(step, 2_000);
+    return () => window.clearInterval(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunning, connected, authenticated, buying, closing, activePosition, proposal, tradeSignal, onBuy, onClose, autoMaxTrades, autoTrades, autoStake, symbol?.underlying_symbol]);
+
+  // Never keep trading after the socket or Deriv session disappears.
+  useEffect(() => {
+    if (!autoRunning || (connected && authenticated)) return;
+    setAutoRunning(false);
+    setAutoStopReason(!authenticated ? 'Deriv session ended — log in again to run auto.' : 'Deriv connection lost — auto stopped.');
+  }, [autoRunning, connected, authenticated]);
+
+  const startAuto = () => {
+    if (!connected || !authenticated) return;
+    clearTradingError?.();
+    setAutoStopReason('');
+    setAutoLog([]);
+    setAutoTrades(0);
+    lastActionRef.current = 0;
+    lastBuyRef.current = 0;
+    lastSellRef.current = 0;
+    buyPendingRef.current = false;
+    sellPendingRef.current = false;
+    setAutoRunning(true);
+    pushAutoLog(`Auto started · $${autoStake} stake · max ${autoMaxTrades} trades.`);
+  };
+  const stopAuto = () => {
+    setAutoRunning(false);
+    pushAutoLog('Auto stopped by user.');
+  };
+
   const saveModels = (next: SavedModel[]) => {
     setModels(next);
     try { sessionStorage.setItem('macx-agent-models-v1', JSON.stringify(next)); } catch { /* Memory-only fallback. */ }
@@ -284,14 +456,27 @@ export function AgentWorkstation({
   const closePosition = () => { if (activePosition) onClose(activePosition.contract_id, activePosition.bid_price); };
   const latestEvent = events[0];
   const barrierWarning = proposal?.hasCrossedBarrier || barrierNear;
+  const showPanels = panelsOpen && !autoRunning;
+  const runDisabled = !connected || !authenticated || buying || closing;
 
   return (
-    <div className="agent-station flex min-h-0 flex-1 overflow-hidden px-2 py-1.5 sm:px-3">
+    <div className={`agent-station flex min-h-0 flex-1 overflow-hidden px-2 py-1.5 sm:px-3 ${showPanels ? '' : 'is-compact'}`}>
       <div className="agent-shell mx-auto flex h-full min-h-0 w-full max-w-[1800px] flex-col gap-1.5">
         <header className="station-header flex shrink-0 items-center justify-between gap-2 rounded-lg border border-cyan-400/15 bg-[#08111b] px-2.5 py-1.5">
-          <div className="flex min-w-0 items-center gap-2"><div className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-4 w-4 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400"/></div><div className="min-w-0"><div className="truncate font-mono text-[11px] font-bold tracking-[.16em] text-slate-100">MACX // AGENT STATION</div><div className="hidden font-mono text-[8px] tracking-wider text-slate-500 sm:block">LIVE OBSERVATION · MANUAL EXECUTION</div></div></div>
-          <div className="flex shrink-0 items-center gap-1.5"><span className={`flex items-center gap-1 rounded-full border px-2 py-1 font-mono text-[8px] ${connected ? 'border-emerald-400/20 bg-emerald-400/5 text-emerald-300' : 'border-rose-400/20 bg-rose-400/5 text-rose-300'}`}><span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`}/>{connected ? 'LIVE' : 'OFFLINE'}</span><Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)} className="h-7 border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-200 hover:bg-slate-800"><Settings2 className="mr-1 h-3.5 w-3.5"/>Models <span className="ml-1 rounded bg-slate-800 px-1 text-[8px]">{models.length}</span></Button></div>
+          <div className="flex min-w-0 items-center gap-2"><div className="relative grid h-7 w-7 shrink-0 place-items-center rounded-md border border-cyan-300/20 bg-cyan-300/5"><Bot className="h-4 w-4 text-cyan-300"/><span className="agent-pulse absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400"/></div><div className="min-w-0"><div className="truncate font-mono text-[11px] font-bold tracking-[.16em] text-slate-100">MACX // AGENT STATION</div><div className="hidden font-mono text-[8px] tracking-wider text-slate-500 sm:block">{autoRunning ? 'AUTO EXECUTION · VOL-DRIVEN' : showPanels ? 'LIVE OBSERVATION · MANUAL EXECUTION' : 'CHART FOCUS · MANUAL EXECUTION'}</div></div></div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className={`flex items-center gap-1 rounded-full border px-2 py-1 font-mono text-[8px] ${connected ? 'border-emerald-400/20 bg-emerald-400/5 text-emerald-300' : 'border-rose-400/20 bg-rose-400/5 text-rose-300'}`}><span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`}/>{connected ? 'LIVE' : 'OFFLINE'}</span>
+            {!autoRunning && <Button variant="ghost" size="sm" onClick={() => setPanelsOpen(value => !value)} title={panelsOpen ? 'Focus chart (hide control panels)' : 'Show control panels'} className="h-7 border border-slate-700 bg-slate-900 px-1.5 text-slate-300 hover:bg-slate-800">{panelsOpen ? <ChevronUp className="h-3.5 w-3.5"/> : <ChevronDown className="h-3.5 w-3.5"/>}</Button>}
+            {autoRunning ? (
+              <Button size="sm" onClick={stopAuto} className="h-7 border border-rose-300/30 bg-rose-500/15 px-2 font-mono text-[9px] font-bold text-rose-100 hover:bg-rose-500/25"><Square className="mr-1 h-3 w-3"/>STOP</Button>
+            ) : (
+              <Button size="sm" disabled={runDisabled} onClick={startAuto} title={!authenticated ? 'Log in with Deriv to enable auto trading' : !connected ? 'Waiting for Deriv connection' : undefined} className="h-7 border border-emerald-300/30 bg-emerald-500/15 px-2 font-mono text-[9px] font-bold text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40"><Play className="mr-1 h-3 w-3"/>RUN AUTO</Button>
+            )}
+            <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)} className="h-7 border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-200 hover:bg-slate-800"><Settings2 className="mr-1 h-3.5 w-3.5"/>Models <span className="ml-1 rounded bg-slate-800 px-1 text-[8px]">{models.length}</span></Button>
+          </div>
         </header>
+
+        {showPanels ? (<>
 
         <div className="station-metrics grid shrink-0 grid-cols-4 gap-1 sm:grid-cols-4 lg:grid-cols-8">
           <Metric label="MARKET" value={marketName} suffix={symbol?.underlying_symbol || ''} tone="cyan"/>
@@ -350,11 +535,50 @@ export function AgentWorkstation({
         </div>
 
         <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">Signals are manual review only · no outcome guaranteed</span></footer>
+        </>) : (
+          <>
+            <section className="auto-status shrink-0 rounded-lg border border-cyan-400/20 bg-[#08111b] px-2 py-1.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[9px]">
+                <span className={`font-bold tracking-wider ${signalTone}`}>{autoRunning ? 'AUTO' : 'MANUAL'} · {tradeSignal}</span>
+                <span className="text-slate-500">VOL <span className="text-violet-200">{fmt(analytics.vol, 4)}%</span></span>
+                <span className="text-slate-500">RATE <span className="text-cyan-200">{((autoRunning ? autoGrowthRate : growthRate) * 100).toFixed(0)}%</span></span>
+                <span className="text-slate-500">STAKE <span className="text-slate-100">${autoRunning ? autoStake : stake}</span></span>
+                <span className="text-slate-500">TRADES <span className="text-slate-100">{autoTrades}/{autoMaxTrades}</span></span>
+                <span className="text-slate-500">GAP <span className={barrierWarning ? 'text-rose-300' : 'text-slate-100'}>{fmt(minGap, 5)}</span></span>
+                <span className="text-slate-500">SPOT <span className="text-slate-100">{fmt(spot, 5)}</span></span>
+                {activePosition ? <span className="text-rose-200">OPEN #{activePosition.contract_id} · {activePosition.is_valid_to_sell ? 'SELLABLE' : 'WAITING'}</span> : null}
+              </div>
+              {autoStopReason || autoLog[0] ? <p className={`mt-1 truncate font-mono text-[8px] ${autoStopReason ? 'text-rose-300' : 'text-slate-500'}`}>{autoStopReason || autoLog[0]}</p> : null}
+            </section>
+
+            <section className="market-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#0a111a]">
+              <div className="flex h-7 shrink-0 items-center justify-between gap-1 border-b border-slate-800 px-2">
+                <div className="flex min-w-0 items-center gap-1"><CircleDot className="h-3 w-3 shrink-0 text-cyan-300"/><span className="truncate font-mono text-[8px] font-bold tracking-widest text-slate-200">LIVE DERIV CHART</span></div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <label className="relative flex items-center"><select aria-label="Active market" value={symbol?.underlying_symbol || ''} onChange={e => onSymbolChange(e.target.value)} className="h-5 max-w-[120px] appearance-none rounded border border-slate-700 bg-[#0d1823] pl-1.5 pr-5 font-mono text-[8px] text-slate-200 outline-none focus:border-cyan-400/50">{symbols.map(s => <option key={s.underlying_symbol} value={s.underlying_symbol}>{getSymbolDisplayName(s.underlying_symbol)}</option>)}</select><ChevronDown className="pointer-events-none absolute right-1 h-3 w-3 text-slate-400"/></label>
+                  {!autoRunning ? <Button size="sm" disabled={activePosition ? (!connected || closing || !activePosition.is_valid_to_sell) : (!connected || !proposal || buying || !authenticated)} onClick={activePosition ? closePosition : onBuy} className="h-5 px-1.5 font-mono text-[8px] text-cyan-100">{activePosition ? closing ? 'SELLING' : 'SELL' : buying ? 'BUYING' : 'BUY'}</Button> : null}
+                </div>
+              </div>
+              <div className="station-chart min-h-0 flex-1 bg-[#080e15]">{chart}</div>
+              <div className="grid h-5 shrink-0 grid-cols-3 divide-x divide-slate-800 border-t border-slate-800">
+                <MiniStat label="MACD" value={analytics.macd === null ? '—' : analytics.macd > (analytics.macdSignal ?? 0) ? 'ABOVE' : 'BELOW'} icon={<Waves className="h-2.5 w-2.5 text-violet-300"/>}/>
+                <MiniStat label="RSI14" value={fmt(analytics.rsi14, 1)} icon={<Activity className="h-2.5 w-2.5 text-blue-300"/>}/>
+                <MiniStat label="BARRIER" value={barrierWarning ? 'REVIEW' : fmt(minGap, 4)} icon={<Gauge className="h-2.5 w-2.5 text-amber-300"/>}/>
+              </div>
+            </section>
+            <footer className="flex h-4 shrink-0 items-center justify-between gap-2 px-1 font-mono text-[7px] uppercase tracking-wider text-slate-600"><span className="truncate">{error ? `DERIV: ${error}` : loading ? 'Connecting to Deriv…' : `${marketName} · ${analytics.data.length} ticks`}</span><span className="shrink-0">{autoRunning ? 'Auto executing · keep this tab open' : 'Chart focus · panels hidden'}</span></footer>
+          </>
+        )}
       </div>
 
       {settingsOpen && <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) setSettingsOpen(false); }}>
         <section role="dialog" aria-modal="true" aria-labelledby="model-settings-title" className="max-h-[94dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-cyan-300/20 bg-[#0a111a] p-4 shadow-[0_0_70px_rgba(34,211,238,.08)]">
           <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-cyan-300"/><h2 id="model-settings-title" className="font-mono text-sm font-bold tracking-widest text-slate-100">MODEL CATALOG / ROUTING</h2></div><p className="mt-1 font-mono text-[9px] text-slate-500">Load current choices, save a model, then assign it to a robot.</p></div><Button size="icon" variant="ghost" onClick={() => setSettingsOpen(false)} aria-label="Close settings" className="text-slate-400 hover:bg-slate-800"><X className="h-4 w-4"/></Button></div>
+          <div className="mt-3 grid gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/[.04] p-2.5 sm:grid-cols-2">
+            <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Auto stake · USD</span><Input type="number" min="0.35" step="0.01" value={autoStake} onChange={e => setAutoStake(Math.max(0.35, Number(e.target.value) || 0.35))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
+            <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Max trades per run</span><Input type="number" min="1" max="100" step="1" value={autoMaxTrades} onChange={e => setAutoMaxTrades(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
+            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO trades the local signal for you: buys on BUY CANDIDATE, closes on CLOSE REVIEW, and picks the growth rate from live volatility. Stop leaves any open contract untouched. Real funds — use a demo account first.</p>
+          </div>
           <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
           <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>
           <div className="mt-2 flex flex-wrap items-center gap-2"><Button disabled={!apiKey.trim() || catalogBusy} onClick={loadCatalog} variant="outline" className="h-7 border-slate-700 px-2 font-mono text-[9px] text-slate-200">{catalogBusy ? 'LOADING…' : 'LOAD MODEL CATALOG'}</Button><span className="font-mono text-[8px] text-slate-500">Groq: open-weight · OpenRouter: free text models · Gemini: available text models</span></div>

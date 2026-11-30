@@ -285,3 +285,35 @@
 @media (prefers-reduced-motion: reduce) {
   .orbit-packet { animation: none; }
 }
+
+/* Chart-first mode: the compact status strip is the only panel above the chart. */
+.agent-station.is-compact {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+.agent-station.is-compact .agent-shell {
+  gap: 3px;
+}
+.agent-station.is-compact .station-header {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.agent-station.is-compact .station-header div.hidden {
+  display: none;
+}
+.agent-station.is-compact .auto-status {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.agent-station.is-compact .market-panel {
+  min-height: 0;
+}
+.agent-station.is-compact .station-chart {
+  min-height: 0;
+  flex: 1 1 auto;
+}
+@media (max-width: 700px) {
+  .agent-station.is-compact .auto-status .font-mono {
+    font-size: 7px;
+  }
+}

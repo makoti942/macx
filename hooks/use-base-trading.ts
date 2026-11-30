@@ -41,6 +41,7 @@ export interface UseBaseTradingReturn {
   defaultStake: number;
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
+  refreshOpenPositions: (contractId?: number) => Promise<void>;
   refreshClosedPositions: () => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
@@ -113,7 +114,7 @@ export function useBaseTrading({
     });
   }, [ws, isConnected, localize]);
 
-  const { positions: openPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
+  const { positions: openPositions, refresh: refreshOpenPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
 
   const { positions: closedPositions, refresh: refreshClosedPositions } = useClosedPositions(
     ws,
@@ -128,13 +129,16 @@ export function useBaseTrading({
     clearSellError,
   } = useSellContract(ws, isConnected);
 
-  // Refresh the closed-positions table after each successful sell.
+  // Only refresh history when the broker actually confirmed the sell, and
+  // sync the open list immediately so a missed POC push cannot leave a sold
+  // contract showing as open.
   const sellContract = useCallback(
     async (contractId: number, bidPrice: string) => {
-      await sellContractRaw(contractId, bidPrice);
-      await refreshClosedPositions();
+      const sold = await sellContractRaw(contractId, bidPrice);
+      await refreshOpenPositions(contractId);
+      if (sold) await refreshClosedPositions();
     },
-    [sellContractRaw, refreshClosedPositions]
+    [sellContractRaw, refreshOpenPositions, refreshClosedPositions]
   );
 
   return {
@@ -154,6 +158,7 @@ export function useBaseTrading({
     defaultStake,
     openPositions,
     closedPositions,
+    refreshOpenPositions,
     refreshClosedPositions,
     sellContract,
     sellingId,

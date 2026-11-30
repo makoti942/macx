@@ -56,6 +56,7 @@ export function LiveAccumulator({
   return (
     <AccumulatorView
       authState={authState}
+      canTrade={authState === 'authenticated' && !!auth.wsUrl}
       accounts={accounts}
       activeAccount={activeAccount}
       onLogin={login}
@@ -86,6 +87,8 @@ export function LiveAccumulator({
       buyResult={trading.buyResult}
       buyError={trading.buyError}
       clearBuyResult={trading.clearBuyResult}
+      sellError={trading.sellError}
+      clearSellError={trading.clearSellError}
       openPositions={trading.openPositions}
       sellContract={trading.sellContract}
       sellingId={trading.sellingId}

@@ -2,6 +2,19 @@
 
 A self-hosted accumulator options trading app built on the Deriv WebSocket API. Your stake grows at a chosen growth rate for every tick the spot price stays within the barrier range.
 
+## Auto trading (Run button)
+
+The workstation header has a **RUN AUTO** button (enabled once you are logged in to Deriv and the WebSocket is live). While it is running:
+
+- **Entries** are placed automatically when the local review signal is `BUY CANDIDATE`.
+- **Exits** are requested automatically when an open Accumulator shows `CLOSE REVIEW` (barrier near/crossed or a recent spike outlier). The run retries a sell if Deriv does not allow selling yet.
+- **Growth rate** is chosen automatically from live realized volatility relative to a rolling baseline (higher volatility → lower growth rate). It only changes between trades, with a cooldown, so quotes stay valid.
+- **Stake** and a **maximum trades per run** are set once in the Models/Settings dialog; after that the only control is RUN/STOP.
+
+A run stops on a broker error, a lost connection/session, or the trade cap. **STOP** leaves any open contract untouched. Automation places real orders with real funds — test with a demo account first. Keep the tab open while it runs.
+
+The workstation now opens in a chart-first layout: the signal orbit and input panels are hidden, leaving a slim status strip and the largest possible chart. Use the chevron in the header to show the full panels when you want to inspect or configure them manually.
+
 ## Prerequisites
 
 - Node.js 18.18 or later.

@@ -91,6 +91,8 @@ const noopAsyncAuth = async () => {};
 export interface AccumulatorViewProps {
   // Auth
   authState: AuthState;
+  /** True only when the authenticated socket is ready for trading (not just a stored session). */
+  canTrade?: boolean;
   accounts: DerivAccount[];
   activeAccount: DerivAccount | null;
   onLogin: () => Promise<void>;
@@ -126,6 +128,8 @@ export interface AccumulatorViewProps {
   buyResult: BuyResult | null;
   buyError: string | null;
   clearBuyResult: () => void;
+  sellError?: string | null;
+  clearSellError?: () => void;
 
   // Positions
   openPositions: OpenPosition[];
@@ -167,6 +171,7 @@ export interface AccumulatorViewProps {
 
 export function AccumulatorView({
   authState,
+  canTrade,
   accounts,
   activeAccount,
   onLogin,
@@ -194,6 +199,8 @@ export function AccumulatorView({
   buyResult,
   buyError,
   clearBuyResult,
+  sellError,
+  clearSellError,
   openPositions,
   sellContract,
   sellingId,
@@ -215,6 +222,7 @@ export function AccumulatorView({
 }: AccumulatorViewProps) {
   const { localize, locale } = useAppTranslations();
   const isMobile = useIsMobile();
+  const tradeReady = canTrade ?? (authState === 'authenticated');
   const chartHidden = appConfig?.chart?.hidden ?? false;
   // The live app is now the workstation regardless of any legacy no-code
   // settings; the editor preview remains available in edit mode.
@@ -252,21 +260,25 @@ export function AccumulatorView({
   // surface (standard, configurable, pinned). Edit mode stays inert — the
   // editor owns Buy clicks there, and its auth actions are already no-ops.
   const handleBuy = useCallback(async () => {
-    if (editMode) return;
+    if (editMode || isBuying) return;
     // Mid-OAuth (the ?code= callback) the header already shows a login in
     // progress — don't stack a "please log in" prompt on top of it.
     if (authState === 'authenticating') return;
-    if (authState !== 'authenticated') {
-      setShowLoginPrompt(true);
+    if (!tradeReady) {
+      // Authenticated session but the authorized socket is not ready yet.
+      if (authState !== 'authenticated') setShowLoginPrompt(true);
       return;
     }
     await buyContract();
-  }, [editMode, authState, buyContract]);
+  }, [editMode, isBuying, authState, tradeReady, buyContract]);
 
-  // Accumulators only allow 1 trade at a time — find the active ACCU position for the current symbol
-  const activeAccuPosition = openPositions.find(
-    (proposal) => proposal.contract_type === 'ACCU' && proposal.underlying_symbol === activeSymbol?.underlying_symbol
-  ) ?? null;
+  // Accumulators only allow 1 trade at a time. Prefer the position on the
+  // selected market, but fall back to any ACCU position so switching symbols
+  // never hides the Sell button for a contract that is still running.
+  const accuPositions = openPositions.filter((position) => position.contract_type === 'ACCU');
+  const activeAccuPosition = accuPositions.find(
+    (position) => position.underlying_symbol === activeSymbol?.underlying_symbol
+  ) ?? accuPositions.find((position) => position.status === 'open' && !position.is_sold && !position.is_expired) ?? null;
 
   // Barrier color: green (#008832) when tick is inside, red (#cc2e3d) when crossed.
   const barrierColor = proposal?.hasCrossedBarrier ? '#cc2e3d' : '#008832';
@@ -445,7 +457,7 @@ export function AccumulatorView({
         activePosition={activeAccuPosition}
         onClose={sellContract}
         isClosing={sellingId === activeAccuPosition?.contract_id}
-        isAuthenticated={authState === 'authenticated'}
+        isAuthenticated={tradeReady}
         editMode={editMode}
         onSelect={onSelect}
         selectedKey={selectedKey}
@@ -497,7 +509,13 @@ export function AccumulatorView({
           onClose={sellContract}
           buying={isBuying}
           closing={sellingId === activeAccuPosition?.contract_id}
-          authenticated={authState === 'authenticated'}
+          authenticated={tradeReady}
+          buyError={buyError}
+          sellError={sellError}
+          clearTradingError={() => {
+            clearBuyResult();
+            clearSellError?.();
+          }}
         />
       ) : appConfig ? (
         isMobile ? (
@@ -571,7 +589,7 @@ export function AccumulatorView({
                       activePosition={activeAccuPosition}
                       onClose={sellContract}
                       isClosing={sellingId === activeAccuPosition?.contract_id}
-                      isAuthenticated={authState === 'authenticated'}
+                      isAuthenticated={tradeReady}
                     />
                   </CardContent>
                 </Card>

@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { isDerivApiError } from '@deriv/core';
 import type { DerivWS, ProposalInfo } from '@deriv/core';
 
 export interface AccumulatorProposalParams {
@@ -76,42 +77,50 @@ export function useAccumulatorProposal(
   params: AccumulatorProposalParams | null
 ): UseAccumulatorProposalReturn {
   const [proposal, setProposal] = useState<AccumulatorProposalInfo | null>(null);
-  const unsubRef = useRef<(() => void) | null>(null);
+  const unsubRef = useRef<(() => Promise<void>) | null>(null);
   // Track previous barriers for delayed display — barriers shown on chart are
   // one tick behind.
   const prevBarriersRef = useRef<{ high: string; low: string } | null>(null);
 
   useEffect(() => {
-    if (unsubRef.current) {
-      unsubRef.current();
-      unsubRef.current = null;
-    }
-
-    if (!ws || !isConnected || !params || params.amount <= 0) {
-      setProposal(null);
-      return;
-    }
-
     let cancelled = false;
+    const previousUnsub = unsubRef.current;
+    unsubRef.current = null;
 
-    const payload: Record<string, unknown> = {
-      proposal: 1,
-      amount: params.amount,
-      basis: 'stake',
-      contract_type: 'ACCU',
-      currency: params.currency,
-      underlying_symbol: params.symbol,
-      growth_rate: params.growthRate,
-    };
-
-    if (params.takeProfit && params.takeProfit > 0) {
-      payload.limit_order = { take_profit: params.takeProfit };
-    }
-
-    ws.subscribe(payload, (data) => {
+    const start = async () => {
+      // The API warns that re-subscribing before the forget is acknowledged
+      // returns AlreadySubscribed, which used to silently kill the quote.
+      if (previousUnsub) {
+        try { await previousUnsub(); } catch { /* Stream may already be gone. */ }
+      }
       if (cancelled) return;
-      const resp = data as unknown as AccumulatorProposalResponse;
-      if (resp.proposal) {
+
+      if (!ws || !isConnected || !params || params.amount <= 0) {
+        setProposal(null);
+        return;
+      }
+
+      setProposal(null);
+
+      const payload: Record<string, unknown> = {
+        proposal: 1,
+        amount: params.amount,
+        basis: 'stake',
+        contract_type: 'ACCU',
+        currency: params.currency,
+        underlying_symbol: params.symbol,
+        growth_rate: params.growthRate,
+      };
+
+      if (params.takeProfit && params.takeProfit > 0) {
+        payload.limit_order = { take_profit: params.takeProfit };
+      }
+
+      const socket = ws;
+      const handler = (data: Record<string, unknown>) => {
+        if (cancelled) return;
+        const resp = data as unknown as AccumulatorProposalResponse;
+        if (!resp.proposal) return;
         const p = resp.proposal;
         const details = p.contract_details;
         const newHigh = details?.high_barrier ?? '';
@@ -121,13 +130,8 @@ export function useAccumulatorProposal(
         // The first time barriers arrive, show them immediately.
         const displayedHigh = prevBarriersRef.current?.high ?? newHigh;
         const displayedLow = prevBarriersRef.current?.low ?? newLow;
-
-        // Store current barriers as the "previous" for next tick
         prevBarriersRef.current = { high: newHigh, low: newLow };
 
-        // Detect if the current spot has crossed the displayed barriers.
-        // The current spot (p.spot) is compared against the DISPLAYED barriers
-        // (which are the previous tick's barriers).
         const spot = p.spot;
         const highNum = parseFloat(displayedHigh);
         const lowNum = parseFloat(displayedLow);
@@ -149,25 +153,30 @@ export function useAccumulatorProposal(
           barrierSpotDistance: details?.barrier_spot_distance ?? '',
           hasCrossedBarrier,
         });
-      }
-    }).then((sub) => {
-      if (cancelled) {
-        sub.unsubscribe();
-      } else {
-        unsubRef.current = sub.unsubscribe;
-      }
-    }).catch(() => {
-      if (!cancelled) setProposal(null);
-    });
+      };
 
-    return () => {
-      cancelled = true;
-      setProposal(null);
-      if (unsubRef.current) {
-        unsubRef.current();
-        unsubRef.current = null;
-      }
+      const subscribe = async (attempt: number): Promise<void> => {
+        try {
+          const sub = await socket.subscribe(payload, handler);
+          if (cancelled) {
+            try { await sub.unsubscribe(); } catch { /* ignore */ }
+            return;
+          }
+          unsubRef.current = sub.unsubscribe;
+        } catch (err) {
+          if (cancelled) return;
+          if (isDerivApiError(err) && err.code === 'AlreadySubscribed' && attempt === 0) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            await subscribe(1);
+          }
+          // Keep the last valid quote instead of blanking the UI on a stream error.
+        }
+      };
+      await subscribe(0);
     };
+
+    void start();
+    return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ws, isConnected, params?.symbol, params?.amount, params?.growthRate, params?.currency, params?.takeProfit]);
 

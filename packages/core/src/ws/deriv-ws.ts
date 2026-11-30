@@ -7,7 +7,10 @@ type ReconnectExhaustedHandler = () => void;
 interface PendingRequest {
   resolve: (data: Record<string, unknown>) => void;
   reject: (error: Error) => void;
+  timeout?: ReturnType<typeof setTimeout>;
 }
+
+const REQUEST_TIMEOUT_MS = 20_000;
 
 /**
  * A Deriv API `error` payload, surfaced as a rejection.
@@ -157,6 +160,13 @@ export class DerivWS {
         this.isConnecting = false;
         this.stopPing();
         this.subscriptionHandlers.clear();
+        // Settle in-flight one-shot requests (buy/sell included). Otherwise
+        // their promises hang forever and the UI stays stuck on "BUYING…".
+        this.pendingRequests.forEach(request => {
+          if (request.timeout) clearTimeout(request.timeout);
+          request.reject(new Error('WebSocket connection closed'));
+        });
+        this.pendingRequests.clear();
         this.notifyConnectionState(false);
         this.attemptReconnect();
       };
@@ -176,9 +186,14 @@ export class DerivWS {
       const reqId = ++this.reqIdCounter;
       const message = { ...payload, req_id: reqId };
 
+      const timeout = setTimeout(() => {
+        if (this.pendingRequests.delete(reqId)) reject(new Error('Request timed out'));
+      }, REQUEST_TIMEOUT_MS);
+
       this.pendingRequests.set(reqId, {
         resolve: resolve as (data: Record<string, unknown>) => void,
         reject,
+        timeout,
       });
 
       this.ws.send(JSON.stringify(message));
@@ -252,6 +267,10 @@ export class DerivWS {
       this.ws.close();
       this.ws = null;
     }
+    this.pendingRequests.forEach(request => {
+      if (request.timeout) clearTimeout(request.timeout);
+      request.reject(new Error('WebSocket connection closed'));
+    });
     this.pendingRequests.clear();
     this.subscriptionHandlers.clear();
   }
@@ -273,6 +292,7 @@ export class DerivWS {
       if (reqId && this.pendingRequests.has(reqId)) {
         const pending = this.pendingRequests.get(reqId)!;
         this.pendingRequests.delete(reqId);
+        if (pending.timeout) clearTimeout(pending.timeout);
         pending.reject(toDerivApiError(data));
       }
       return;
@@ -288,6 +308,7 @@ export class DerivWS {
     if (reqId && this.pendingRequests.has(reqId)) {
       const pending = this.pendingRequests.get(reqId)!;
       this.pendingRequests.delete(reqId);
+      if (pending.timeout) clearTimeout(pending.timeout);
       pending.resolve(data);
     }
   }

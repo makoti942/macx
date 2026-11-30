@@ -117,5 +117,22 @@ export function useOpenPositions(
     };
   }, [ws, isConnected, isAuthenticated, scheduleRemoval]);
 
-  return { positions };
+  /**
+   * Fetch a fresh snapshot for a contract after a buy/sell. The global message
+   * listener above upserts the response into `positions`, so a missed POC push
+   * can no longer leave the UI stuck on "Buy" with no Sell button.
+   */
+  const refresh = useCallback(async (contractId?: number) => {
+    if (!ws || !isConnected || !isAuthenticated) return;
+    try {
+      await ws.send({
+        proposal_open_contract: 1,
+        ...(contractId ? { contract_id: contractId } : {}),
+      });
+    } catch {
+      // The subscription stream remains authoritative; do not break trading.
+    }
+  }, [ws, isConnected, isAuthenticated]);
+
+  return { positions, refresh };
 }
