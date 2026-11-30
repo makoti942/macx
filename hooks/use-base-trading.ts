@@ -65,8 +65,8 @@ export function useBaseTrading({
 }: UseBaseTradingParams): UseBaseTradingReturn {
   const { localize } = useAppTranslations();
 
-  // When the authenticated WS exhausts all reconnect attempts, fall back to
-  // the public WS by triggering logout.
+  // When the authenticated WS exhausts all reconnect attempts, ask the auth
+  // layer for a fresh OTP/token instead of logging the trader out.
   useEffect(() => {
     if (isExhausted && ws) {
       onAuthWSFailed?.();

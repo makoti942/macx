@@ -61,13 +61,32 @@ export function storeAuthInfo(authInfo: AuthInfo): void {
   localStorage.setItem(AUTH_INFO_KEY, JSON.stringify(authInfo));
 }
 
-export function getAuthInfo(): AuthInfo | null {
+/**
+ * Return the stored token pair without checking expiry.
+ *
+ * `getAuthInfo()` is intentionally expiry-aware for API calls, but the auth
+ * bootstrap needs the expired record too — otherwise `refresh_token` is never
+ * reached and the user is logged out as soon as the access token expires.
+ */
+export function getStoredAuthInfo(): AuthInfo | null {
   const raw = localStorage.getItem(AUTH_INFO_KEY);
   if (!raw) return null;
 
-  const authInfo: AuthInfo = JSON.parse(raw);
+  try {
+    const authInfo = JSON.parse(raw) as AuthInfo;
+    if (!authInfo?.access_token || !authInfo?.refresh_token) return null;
+    return authInfo;
+  } catch {
+    clearAuthInfo();
+    return null;
+  }
+}
+
+export function getAuthInfo(): AuthInfo | null {
+  const authInfo = getStoredAuthInfo();
+  if (!authInfo) return null;
   if (authInfo.expires_at && Date.now() > authInfo.expires_at * 1000) {
-    return null; // Token expired
+    return null; // Token expired — refresh via getStoredAuthInfo(), not this getter.
   }
   return authInfo;
 }

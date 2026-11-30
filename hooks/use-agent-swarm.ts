@@ -21,7 +21,9 @@ export const SIGNAL_LOCK_MS = 8_000;
 /** Background model refresh cadence while auto is running. */
 export const MODEL_REFRESH_MS = 20_000;
 /** Ignore model findings older than this (allows a slow sequential fan-out). */
-export const MODEL_FRESH_MS = 90_000;
+export const MODEL_FRESH_MS = 45_000;
+/** One volatility bucket is ~25% of the session baseline. A bucket change invalidates stale AI rate advice. */
+const VOL_BUCKET_STEP = 0.25;
 
 export interface SwarmAgentSpec {
   id: SwarmAgentId;
@@ -97,6 +99,7 @@ export function useAgentSwarm({
   const [stableForMs, setStableForMs] = useState(0);
   const [aiBusy, setAiBusy] = useState(false);
   const [lastAiAt, setLastAiAt] = useState<number | null>(null);
+  const [modelEpoch, setModelEpoch] = useState(0);
 
   const candidateRef = useRef<CandidateState | null>(null);
   const confirmedRef = useRef<SwarmDecision>(WAIT_DECISION);
@@ -114,6 +117,7 @@ export function useAgentSwarm({
   const localFindingsRef = useRef<AgentFinding[]>([]);
   const peerFindingsRef = useRef<AgentFinding[]>([]);
   const modelFindingsRef = useRef(modelFindings);
+  const volBucketRef = useRef('');
   snapshotRef.current = snapshot;
   agentsRef.current = agents;
   assignmentsRef.current = assignments;
@@ -122,6 +126,19 @@ export function useAgentSwarm({
   onReportRef.current = onReport;
   onErrorRef.current = onError;
   modelFindingsRef.current = modelFindings;
+
+  // A volatility regime change makes prior rate advice stale. Drop it and
+  // restart the model round immediately so the live volatility agent leads.
+  useEffect(() => {
+    const bucket = `${Math.round(snapshot.volatilityRatio / VOL_BUCKET_STEP)}:${snapshot.growthRateOptions.join(',')}`;
+    if (bucket === volBucketRef.current) return;
+    const hadBucket = Boolean(volBucketRef.current);
+    volBucketRef.current = bucket;
+    if (!hadBucket) return;
+    modelFindingsRef.current = {};
+    setModelFindings({});
+    setModelEpoch(epoch => epoch + 1);
+  }, [snapshot.volatilityRatio, snapshot.growthRateOptions]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 500);
@@ -198,10 +215,13 @@ export function useAgentSwarm({
 
   const askModel = useCallback(async (
     spec: SwarmAgentSpec,
-    currentSnapshot: SwarmSnapshot,
     peers: AgentFinding[],
     focus: string
   ): Promise<AgentFinding | null> => {
+    // Read the newest ticks at the moment this agent is called. A sequential
+    // fan-out can take a minute; capturing one snapshot at the start left the
+    // Master analysing prices that were already stale.
+    const currentSnapshot = snapshotRef.current;
     const context = buildAgentPrompt({
       agent: { id: spec.id, title: spec.title, task: spec.task },
       snapshot: currentSnapshot,
@@ -231,7 +251,6 @@ export function useAgentSwarm({
 
     busyRef.current = true;
     setAiBusy(true);
-    const currentSnapshot = snapshotRef.current;
     const nextFindings: Record<string, AgentFinding> = { ...modelFindingsRef.current };
 
     try {
@@ -240,7 +259,7 @@ export function useAgentSwarm({
       for (const spec of specialists) {
         const peers = [...localFindingsRef.current, ...Object.values(nextFindings)]
           .filter(finding => finding.agent !== spec.id);
-        const parsed = await askModel(spec, currentSnapshot, peers, `Return the structured JSON decision requested in SHARED BLACKBOARD. Specialist focus: ${spec.task}`);
+        const parsed = await askModel(spec, peers, `Return the structured JSON decision requested in SHARED BLACKBOARD. Specialist focus: ${spec.task}`);
         if (parsed) {
           nextFindings[spec.id] = parsed;
           modelFindingsRef.current = nextFindings;
@@ -250,7 +269,7 @@ export function useAgentSwarm({
 
       if (masterSpec && hasMaster) {
         const peers = [...localFindingsRef.current, ...Object.values(nextFindings)];
-        const parsed = await askModel(masterSpec, currentSnapshot, peers, `Synthesize the shared blackboard into one structured JSON decision. ${masterSpec.task}`);
+        const parsed = await askModel(masterSpec, peers, `Synthesize the shared blackboard into one structured JSON decision. ${masterSpec.task}`);
         if (parsed) {
           nextFindings.master = parsed;
           modelFindingsRef.current = nextFindings;
@@ -269,7 +288,7 @@ export function useAgentSwarm({
     void runModels();
     const timer = window.setInterval(() => { void runModels(); }, refreshMs);
     return () => window.clearInterval(timer);
-  }, [enabled, runModels, refreshMs]);
+  }, [enabled, runModels, refreshMs, modelEpoch]);
 
   return { findings, candidate, decision, stableForMs, aiBusy, lastAiAt, releaseDecision };
 }

@@ -204,8 +204,19 @@ export async function refreshAccessToken(
   });
 
   if (!response.ok) {
-    clearAllAuthData();
-    throw new OAuthError(`Token refresh failed (${response.status})`);
+    // Only an explicit rejection means the session is really over. A 5xx or
+    // network interruption must keep the refresh token so the next reconnect
+    // can try again instead of logging the trader out.
+    let reason = '';
+    try {
+      const body = await response.json() as { error?: string; error_description?: string };
+      reason = body.error_description || body.error || '';
+    } catch {
+      // Non-JSON error bodies carry no machine-readable reason.
+    }
+    const invalidGrant = response.status === 400 || response.status === 401 || reason === 'invalid_grant';
+    if (invalidGrant) clearAllAuthData();
+    throw new OAuthError(`Token refresh failed (${response.status})${reason ? `: ${reason}` : ''}`);
   }
 
   const tokenData = await response.json();

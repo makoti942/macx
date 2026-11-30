@@ -8,7 +8,7 @@
  */
 
 export type SwarmAction = 'BUY' | 'CLOSE' | 'HOLD' | 'WAIT';
-export type SwarmAgentId = 'spike' | 'indicators' | 'ticks' | 'barrier' | 'entry' | 'master';
+export type SwarmAgentId = 'volatility' | 'spike' | 'indicators' | 'ticks' | 'barrier' | 'entry' | 'master';
 
 export interface SwarmSnapshot {
   symbol: string;
@@ -57,6 +57,8 @@ export interface SwarmDecision {
   action: SwarmAction;
   confidence: number;
   growthRate: number | null;
+  /** Short explanation of the growth-rate choice, shown in the run log. */
+  rateReason?: string;
   reason: string;
   votes: Partial<Record<SwarmAgentId, SwarmAction>>;
   risk: 'LOW' | 'MEDIUM' | 'HIGH';
@@ -67,6 +69,7 @@ export const WAIT_DECISION: SwarmDecision = {
   action: 'WAIT',
   confidence: 0,
   growthRate: null,
+  rateReason: 'Collecting live volatility evidence.',
   reason: 'Collecting shared agent evidence.',
   votes: {},
   risk: 'LOW',
@@ -94,6 +97,25 @@ export function pickGrowthRate(options: number[], volatilityRatio: number, spike
   return options[clamp(index, 0, last)];
 }
 
+/**
+ * Volatility-first rate selection. The ratio to the session baseline is the
+ * primary signal; Bollinger width adds a fast regime check so a sudden range
+ * expansion is not missed while the rolling baseline is still catching up.
+ */
+export function pickVolatilityRate(snapshot: SwarmSnapshot): number | null {
+  // Bollinger width is a fast regime cross-check only. Keep it close to 1 so
+  // the baseline-relative realized volatility remains the primary driver.
+  const widthPressure = finite(snapshot.bollingerWidth)
+    ? clamp((snapshot.bollingerWidth as number) / 1.2, 0.85, 1.25)
+    : 1;
+  const spike = (snapshot.spikeRatio ?? 0) >= 3;
+  return pickGrowthRate(
+    snapshot.growthRateOptions,
+    snapshot.volatilityRatio * widthPressure,
+    spike
+  );
+}
+
 function nearestRate(value: number, options: number[]): number | undefined {
   if (!options.length || !finite(value)) return undefined;
   return options.reduce((best, option) => Math.abs(option - value) < Math.abs(best - value) ? option : best, options[0]);
@@ -111,8 +133,7 @@ function momentumChecks(snapshot: SwarmSnapshot) {
 
 /** Deterministic specialists: always available, even with no AI keys. */
 export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): AgentFinding[] {
-  const options = snapshot.growthRateOptions;
-  const volRate = pickGrowthRate(options, snapshot.volatilityRatio, (snapshot.spikeRatio ?? 0) >= 3);
+  const volRate = pickVolatilityRate(snapshot);
   const spike = (snapshot.spikeRatio ?? 0) >= 3;
   const elevated = (snapshot.spikeRatio ?? 0) >= 2;
   const aligned = momentumChecks(snapshot).filter(Boolean).length;
@@ -123,11 +144,19 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
 
   return [
     {
+      agent: 'volatility',
+      source: 'local',
+      action: spike || snapshot.volatilityRatio > 1.8 ? (snapshot.hasPosition ? 'HOLD' : 'WAIT') : 'HOLD',
+      confidence: spike ? 86 : snapshot.volatilityRatio > 1.8 ? 72 : 62,
+      growthRate: volRate ?? undefined,
+      reason: `Realized volatility ${snapshot.realizedVolatilityPercent === null ? 'n/a' : `${snapshot.realizedVolatilityPercent.toFixed(4)}%`} · ${snapshot.volatilityRatio.toFixed(2)}× session baseline · BB width ${snapshot.bollingerWidth === null ? 'n/a' : `${snapshot.bollingerWidth.toFixed(2)}%`} · spike ${snapshot.spikeRatio === null ? 'n/a' : `${snapshot.spikeRatio.toFixed(1)}×`} → ${volRate === null ? 'no quote' : `${(volRate * 100).toFixed(0)}% rate`} from live options.`,
+      updatedAt: now,
+    },
+    {
       agent: 'spike',
       source: 'local',
       action: spike ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : 'HOLD',
       confidence: spike ? 88 : elevated ? 62 : 52,
-      growthRate: volRate ?? undefined,
       reason: spike
         ? `Latest move is ${snapshot.spikeRatio?.toFixed(1)}× the recent mean — treat as an outlier, not a forecast.`
         : elevated
@@ -140,7 +169,6 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
       source: 'local',
       action: !warm ? 'WAIT' : aligned >= 4 ? (snapshot.hasPosition ? 'HOLD' : 'BUY') : aligned <= 2 ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : 'HOLD',
       confidence: !warm ? 35 : aligned >= 4 ? 55 + aligned * 9 : aligned <= 2 ? 55 + (2 - aligned) * 12 : 55,
-      growthRate: volRate ?? undefined,
       reason: !warm
         ? 'Indicator stack is still warming up; insufficient independent evidence.'
         : `${aligned}/5 momentum checks aligned (MACD, RSI, stochastic, ROC, Bollinger %B). Lagging indicators can disagree.`,
@@ -159,7 +187,6 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
       source: 'local',
       action: snapshot.barrierCrossed || snapshot.barrierNear ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : 'HOLD',
       confidence: snapshot.barrierCrossed ? 96 : snapshot.barrierNear ? 84 : 72,
-      growthRate: volRate ?? undefined,
       reason: snapshot.barrierCrossed
         ? 'Spot has crossed the displayed barrier — contract risk is immediate.'
         : snapshot.barrierNear
@@ -174,7 +201,6 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
       source: 'local',
       action: risk ? (snapshot.hasPosition ? 'CLOSE' : 'WAIT') : warm && aligned >= 4 ? (snapshot.hasPosition ? 'HOLD' : 'BUY') : 'WAIT',
       confidence: risk ? 82 : warm && aligned >= 4 ? 76 : 50,
-      growthRate: volRate ?? undefined,
       reason: risk
         ? 'Risk gate is open: outlier or barrier proximity blocks a fresh entry and favours reviewing an exit.'
         : warm && aligned >= 4
@@ -188,7 +214,14 @@ export function buildLocalFindings(snapshot: SwarmSnapshot, now = Date.now()): A
 /** Weighted consensus. Model findings and local findings use one blackboard. */
 export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnapshot): SwarmDecision {
   const active = findings.filter(finding => finite(finding.confidence));
-  if (!active.length) return { ...WAIT_DECISION, growthRate: pickGrowthRate(snapshot.growthRateOptions, snapshot.volatilityRatio, false) };
+  if (!active.length) {
+    const rate = pickVolatilityRate(snapshot);
+    return {
+      ...WAIT_DECISION,
+      growthRate: rate,
+      rateReason: rate === null ? 'No live growth-rate quote available.' : `Volatility ${snapshot.volatilityRatio.toFixed(2)}× baseline → ${(rate * 100).toFixed(0)}% rate`,
+    };
+  }
 
   const weights = active.map(finding => finding.source === 'model' ? 1.35 : 1);
   const totalWeight = weights.reduce((sum, weight) => sum + weight, 0) || 1;
@@ -221,16 +254,36 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
     confidence = Math.max(confidence, riskFinding.confidence);
   }
 
-  const rateFindings = active.filter(finding => finite(finding.growthRate));
-  let growthRate: number | null = null;
-  if (rateFindings.length && snapshot.growthRateOptions.length) {
-    const total = rateFindings.reduce((sum, finding) => sum + (finding.source === 'model' ? 1.35 : 1), 0);
-    const weightedIndex = rateFindings.reduce((sum, finding) => {
-      const weight = finding.source === 'model' ? 1.35 : 1;
-      const index = Math.max(0, snapshot.growthRateOptions.indexOf(finding.growthRate as number));
-      return sum + index * weight;
-    }, 0) / (total || 1);
-    growthRate = snapshot.growthRateOptions[clamp(Math.round(weightedIndex), 0, snapshot.growthRateOptions.length - 1)];
+  // Growth rate is a volatility decision, not a popularity contest. The local
+  // volatility agent owns the choice from the live option list; model agents
+  // may nudge it by at most one live step so a stale/persuasive model cannot
+  // keep the trader on the wrong barrier width after a regime change.
+  const localVolRate = pickVolatilityRate(snapshot);
+  const options = snapshot.growthRateOptions;
+  let growthRate = localVolRate;
+  let rateReason = localVolRate === null
+    ? 'No live growth-rate quote available.'
+    : `Volatility ${snapshot.volatilityRatio.toFixed(2)}× baseline → ${(localVolRate * 100).toFixed(0)}% rate`;
+
+  const advisoryIndices = active
+    .filter(finding => finding.agent !== 'volatility' && finite(finding.growthRate))
+    .map(finding => options.indexOf(finding.growthRate as number))
+    .filter(index => index >= 0);
+
+  if (growthRate !== null && options.length && advisoryIndices.length) {
+    const baseIndex = Math.max(0, options.indexOf(growthRate));
+    const average = advisoryIndices.reduce((sum, index) => sum + index, 0) / advisoryIndices.length;
+    const adjusted = clamp(
+      Math.round(baseIndex + (average - baseIndex) * 0.34),
+      Math.max(0, baseIndex - 1),
+      Math.min(options.length - 1, baseIndex + 1)
+    );
+    if (adjusted !== baseIndex) {
+      growthRate = options[adjusted];
+      rateReason += ` · agents nudged to ${(growthRate * 100).toFixed(0)}%`;
+    } else {
+      rateReason += ` · ${advisoryIndices.length} agent check${advisoryIndices.length === 1 ? '' : 's'} agreed`;
+    }
   }
 
   const topReasons = [...active]
@@ -246,7 +299,7 @@ export function synthesizeDecision(findings: AgentFinding[], snapshot: SwarmSnap
       ? 'MEDIUM'
       : 'LOW';
 
-  return { action, confidence, growthRate, reason: topReasons, votes, risk, agentCount: active.length };
+  return { action, confidence, growthRate, rateReason, reason: topReasons, votes, risk, agentCount: active.length };
 }
 
 function normalizeAction(value: unknown): SwarmAction | null {
@@ -296,7 +349,8 @@ export function formatSwarmSnapshot(snapshot: SwarmSnapshot, maxPrices = 12): st
     `Volatility ${snapshot.realizedVolatilityPercent === null ? 'n/a' : `${snapshot.realizedVolatilityPercent.toFixed(4)}%`} per tick · ratio vs session baseline ${snapshot.volatilityRatio.toFixed(2)} · spike ${snapshot.spikeRatio === null ? 'n/a' : `${snapshot.spikeRatio.toFixed(1)}×`}`,
     `MACD ${snapshot.macd ?? 'n/a'} / signal ${snapshot.macdSignal ?? 'n/a'} · RSI14 ${snapshot.rsi14 ?? 'n/a'} · stoch ${snapshot.stochasticK ?? 'n/a'}/${snapshot.stochasticD ?? 'n/a'} · ROC ${snapshot.roc14 ?? 'n/a'}% · ATR* ${snapshot.atrProxy14 ?? 'n/a'} · BB%B ${snapshot.bollingerPctB ?? 'n/a'}`,
     `Direction ${snapshot.ups} up / ${snapshot.downs} down · recent prices: ${prices || 'n/a'}`,
-    `Open contract: ${snapshot.hasPosition ? 'yes — CLOSE means sell it' : 'no — BUY means open one'} · stake ${snapshot.stake} · allowed growth rates ${snapshot.growthRateOptions.map(rate => `${(rate * 100).toFixed(0)}%`).join(', ') || 'n/a'}`,
+    `Open contract: ${snapshot.hasPosition ? 'yes — CLOSE means sell it' : 'no — BUY means open one'} · stake ${snapshot.stake} · current growth rate ${(snapshot.currentGrowthRate * 100).toFixed(0)}% · allowed rates ${snapshot.growthRateOptions.map(rate => `${(rate * 100).toFixed(0)}%`).join(', ') || 'n/a'}`,
+    'Rate policy: higher realized volatility, a wider Bollinger range or a spike calls for a LOWER growth rate (wider barriers). Lower volatility supports a HIGHER rate. Use only an allowed rate.',
   ].join('\n');
 }
 

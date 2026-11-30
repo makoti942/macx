@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
-  Activity, ArrowDownRight, ArrowUpRight, Bot, BrainCircuit,
+  Activity, ArrowDownRight, ArrowUpRight, BarChart3, Bot, BrainCircuit,
   Check, ChevronDown, ChevronUp, CircleDot, Gauge, LockKeyhole, Play, Settings2,
   ShieldAlert, Signal, Sparkles, Square, Waves, X,
 } from 'lucide-react';
@@ -19,6 +19,7 @@ import { getSymbolDisplayName } from '../lib/active-symbols-display-names';
 
 const providers = ['Groq', 'OpenRouter', 'Google Gemini'];
 const agentSpecs = [
+  { id: 'volatility', title: 'Volatility & rate desk', short: 'VOLATILITY', role: 'Regime / rate selector', icon: BarChart3, task: 'Rank the live Deriv growth-rate options from realized volatility versus the session baseline, Bollinger width and spike ratio. Prefer a lower rate when the regime is turbulent; return HOLD/WAIT with one allowed rate.', color: 'text-teal-300' },
   { id: 'spike', title: 'Spike observer', short: 'SPIKE', role: 'Anomaly detection', icon: Activity, task: 'Compare the latest move with its recent mean. Return WAIT/CLOSE on a genuine outlier, HOLD otherwise, and never claim to predict a spike.', color: 'text-orange-300' },
   { id: 'indicators', title: 'Momentum & indicator desk', short: 'MOMENTUM', role: 'Trend / momentum stack', icon: Waves, task: 'Score MACD/signal, RSI(14), stochastic %K/%D, ROC(14), ATR proxy and Bollinger %B together. Return BUY only on strong confluence and note lagging-indicator limits.', color: 'text-violet-300' },
   { id: 'ticks', title: 'Tick statistician', short: 'TICKS', role: 'Tick distribution', icon: Signal, task: 'Summarize sample size and recent direction counts. Treat direction as weak evidence and return WAIT until the sample is large enough.', color: 'text-blue-300' },
@@ -27,11 +28,12 @@ const agentSpecs = [
   { id: 'master', title: 'Master agent', short: 'MASTER', role: 'Synthesis · consensus', icon: BrainCircuit, task: 'Synthesize every specialist report on the shared blackboard into one action, confidence, and growth rate. Surface disagreement and uncertainty; do not invent certainty.', color: 'text-fuchsia-300' },
 ] as const;
 const orbitPositions: Record<string, { left: number; top: number }> = {
-  spike: { left: 50, top: 9 },
-  indicators: { left: 87, top: 37 },
-  ticks: { left: 73, top: 86 },
-  barrier: { left: 27, top: 86 },
-  entry: { left: 13, top: 37 },
+  volatility: { left: 50, top: 8 },
+  spike: { left: 85, top: 25 },
+  indicators: { left: 88, top: 65 },
+  ticks: { left: 65, top: 91 },
+  barrier: { left: 35, top: 91 },
+  entry: { left: 12, top: 65 },
 };
 const EMPTY_PRICES: number[] = [];
 
@@ -321,6 +323,7 @@ export function AgentWorkstation({
   const voteSummary = Object.entries(swarm.candidate.votes).map(([agent, vote]) => `${agent}:${vote}`).join(' · ');
 
   const readings = {
+    volatility: { status: growthRateOptionsNum.length ? `${((swarm.candidate.growthRate ?? growthRate) * 100).toFixed(0)}% RATE` : 'NO QUOTE', finding: swarm.candidate.rateReason || `Realized volatility ${fmt(analytics.vol, 4)}% · ${volatilityRatio.toFixed(2)}× session baseline.` },
     spike: { status: spikeFlag ? 'OUTLIER' : analytics.data.length >= 30 ? 'CLEAR' : 'WARM-UP', finding: analytics.spikeRatio === null ? 'Collecting prior moves.' : `${fmt(analytics.spikeRatio, 1)}× the recent mean move; retrospective, not a forecast.` },
     indicators: { status: !indicatorReady ? 'WARM-UP' : momentumAligned ? 'STACK ALIGNED' : 'MIXED', finding: `${trend} · RSI14 ${fmt(analytics.rsi14, 1)} · Stoch ${fmt(analytics.stochasticK, 1)}/${fmt(analytics.stochasticD, 1)} · ROC14 ${fmt(analytics.roc14, 3)}% · ATR proxy ${fmt(analytics.atrProxy14, 5)} · BB %B ${fmt(analytics.bollingerPctB, 2)} / width ${fmt(analytics.bollingerWidth, 2)}%.` },
     ticks: { status: analytics.digits >= 30 ? 'READY' : 'WARM-UP', finding: `${analytics.data.length} prices · ${analytics.ups} up / ${analytics.downs} down · ${analytics.digits} digit samples.` },
@@ -377,9 +380,9 @@ export function AgentWorkstation({
     if (now - lastRateChangeRef.current < 5_000) return;
     lastRateChangeRef.current = now;
     setGrowthRate(rate as GrowthRate);
-    pushAutoLog(`Swarm changed growth rate to ${(rate * 100).toFixed(0)}%.`);
+    pushAutoLog(`Swarm changed growth rate to ${(rate * 100).toFixed(0)}% · ${swarm.candidate.rateReason || 'live volatility decision'}.`);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunning, swarm.candidate.growthRate, growthRate, growthRateOptionsNum, setGrowthRate]);
+  }, [autoRunning, swarm.candidate.growthRate, swarm.candidate.rateReason, growthRate, growthRateOptionsNum, setGrowthRate]);
 
   // Trade errors are visible, but a single broker rejection does not end the run.
   useEffect(() => {
@@ -558,6 +561,8 @@ export function AgentWorkstation({
       market: marketName, symbol: symbol?.underlying_symbol, observedFinding: readings[selectedAgent.id as keyof typeof readings].finding,
       localMetrics: {
         sampleTicks: analytics.data.length, latestPrices: analytics.data.slice(-40), realizedVolatilityPercent: analytics.vol,
+        volatilityRatioVsSessionBaseline: volatilityRatio,
+        allowedGrowthRates: growthRateOptionsNum, currentGrowthRate: growthRate,
         macd: analytics.macd, macdSignal: analytics.macdSignal, rsi14: analytics.rsi14,
         stochasticK: analytics.stochasticK, stochasticD: analytics.stochasticD, roc14Percent: analytics.roc14,
         atrProxy14: analytics.atrProxy14, bollingerPercentB: analytics.bollingerPctB, bollingerWidthPercent: analytics.bollingerWidth,
@@ -619,7 +624,7 @@ export function AgentWorkstation({
           <Metric label="BARRIER GAP" value={fmt(minGap, 5)} suffix={proposal ? (barrierWarning ? 'REVIEW' : 'PRICE UNITS') : 'NO QUOTE'} tone={barrierWarning ? 'red' : 'amber'}/>
           <Metric className="metric-extra" label="REALIZED VOL" value={fmt(analytics.vol, 4)} suffix="% / TICK" tone="violet"/>
           <Metric className="metric-extra" label="MOMENTUM STACK" value={`RSI ${fmt(analytics.rsi14, 1)}`} suffix={`ROC ${fmt(analytics.roc14, 2)}%`} tone="blue"/>
-          <Metric className="metric-extra" label="LAST DIGITS" value={`${analytics.digits}/100`} suffix="SAMPLE" tone="white"/>
+          <Metric className="metric-extra" label="VOL RATIO" value={`${volatilityRatio.toFixed(2)}×`} suffix="SESSION BASE" tone="violet"/>
           <Metric className="metric-extra" label="SPIKE WATCH" value={spikeFlag ? 'OUTLIER' : 'CLEAR'} suffix={analytics.spikeRatio === null ? 'WARM-UP' : `${fmt(analytics.spikeRatio, 1)}× BASE`} tone={spikeFlag ? 'red' : 'green'}/>
         </div>
 
@@ -675,7 +680,7 @@ export function AgentWorkstation({
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[9px]">
                 <span className={`font-bold tracking-wider ${signalTone}`}>{autoRunning ? 'SWARM' : 'MANUAL'} · {displayedSignal} <span className="text-slate-500">{stabilityPct}%/5s</span></span>
                 <span className="text-slate-500">PHASE <span className="text-cyan-200">{autoPhase}</span></span>
-                <span className="text-slate-500">VOL <span className="text-violet-200">{fmt(analytics.vol, 4)}%</span></span>
+                <span className="text-slate-500">VOL <span className="text-violet-200">{fmt(analytics.vol, 4)}% / {volatilityRatio.toFixed(2)}×</span></span>
                 <span className="text-slate-500">RATE <span className="text-cyan-200">{(growthRate * 100).toFixed(0)}%</span></span>
                 <span className="text-slate-500">STAKE <span className="text-slate-100">${autoRunning ? autoStake : stake}</span></span>
                 <span className="text-slate-500">TRADES <span className="text-slate-100">{autoTrades}/{autoMaxTrades}</span></span>
@@ -713,7 +718,7 @@ export function AgentWorkstation({
           <div className="mt-3 grid gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/[.04] p-2.5 sm:grid-cols-2">
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Auto stake · USD</span><Input type="number" min="0.35" step="0.01" value={autoStake} onChange={e => setAutoStake(Math.max(0.35, Number(e.target.value) || 0.35))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
             <label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-emerald-200/70">Max trades per run</span><Input type="number" min="1" max="100" step="1" value={autoMaxTrades} onChange={e => setAutoMaxTrades(Math.max(1, Math.min(100, Math.round(Number(e.target.value) || 1))))} className="h-8 border-emerald-400/20 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label>
-            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Five specialists and the Master exchange findings, then a signal must agree for 5 seconds before the client buys or sells. Growth rate updates automatically from the live consensus. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
+            <p className="font-mono text-[9px] leading-relaxed text-emerald-100/75 sm:col-span-2">RUN AUTO starts the shared agent swarm. Six specialists and the Master exchange findings, then a signal must agree for 5 seconds before the client buys or sells. A dedicated volatility agent ranks the live quote options; the growth rate updates automatically when the regime changes. Broker errors are retried; STOP leaves any open contract untouched. Real funds — use a demo account first.</p>
           </div>
           <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.04] p-2.5 font-mono text-[9px] leading-relaxed text-amber-100/75"><LockKeyhole className="mr-1 inline h-3 w-3"/>Keys stay in tab sessionStorage and are sent only when you load a catalog or run analysis. Use restricted keys. OpenRouter list shows zero-priced chat models; availability/limits change and model licensing varies. Check each model's terms. Provider inference may use quota or incur charges.</div>
           <div className="mt-3 grid gap-2 sm:grid-cols-[.8fr_1.2fr]"><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider</span><select value={provider} onChange={e => { setProvider(e.target.value); setCatalog([]); setSelectedCatalogId(''); setCustomModelId(''); setApiKey(''); setCatalogError(''); }} className="h-8 w-full rounded border border-slate-700 bg-[#080e15] px-2 font-mono text-[10px] text-slate-200">{providers.map(p => <option key={p}>{p}</option>)}</select></label><label><span className="mb-1 block font-mono text-[8px] uppercase tracking-widest text-slate-500">Provider API key</span><Input type="password" autoComplete="new-password" value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste restricted API key" className="h-8 border-slate-700 bg-[#080e15] font-mono text-[10px] text-slate-100"/></label></div>

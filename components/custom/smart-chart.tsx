@@ -140,9 +140,12 @@ export function SmartChartWrapper({
   const toolbarWidget = useCallback(
     () => (
       <ToolbarWidget>
-        <ChartMode onChartType={setChartType} onGranularity={setGranularity} />
+        <ChartMode
+          onChartType={setChartType}
+          onGranularity={(value: number | undefined) => setGranularity(defaultGranularity === 0 ? 0 : value ?? 0)}
+        />
         {!isMobile && <StudyLegend />}
-        {!isMobile && <Views onChartType={setChartType} onGranularity={setGranularity} />}
+        {!isMobile && <Views onChartType={setChartType} onGranularity={(value: number | undefined) => setGranularity(defaultGranularity === 0 ? 0 : value ?? 0)} />}
         <DrawTools />
         {!isMobile && <Share />}
       </ToolbarWidget>
@@ -155,6 +158,9 @@ export function SmartChartWrapper({
     [onSymbolChange]
   );
 
+  // Accumulator contracts are tick-only. SmartCharts otherwise lets the user
+  // select 1m candles (granularity 60), which the Flutter engine rejects for
+  // synthetic indices with `Invalid argument: 60`.
   return (
     <div className="relative h-full min-h-0 w-full overflow-clip rounded-md border border-border/50 dark:border-white/[0.08] bg-muted/30">
       {isReadyToMount && <SmartChart
@@ -172,6 +178,7 @@ export function SmartChartWrapper({
         getQuotes={getQuotes}
         granularity={granularity}
         id={chartId}
+        allowTickChartTypeOnly={defaultGranularity === 0 || chartId === 'accumulator-chart'}
         isConnectionOpened={isConnectionOpened}
         isLive={isLive}
         isMobile={isMobile}

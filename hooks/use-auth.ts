@@ -9,7 +9,7 @@ import {
   fetchAccounts,
   getWebSocketOTP,
   logout as coreLogout,
-  getAuthInfo,
+  getStoredAuthInfo,
   getDerivAccounts,
   getActiveLoginId,
   storeDerivAccounts,
@@ -133,6 +133,10 @@ export interface UseAuthReturn {
   login: () => Promise<void>;
   signUp: () => Promise<void>;
   logout: () => void;
+  /** Fetch a fresh one-time WS URL for the active account. Safe to call repeatedly. */
+  refreshWebSocketUrl: () => Promise<string>;
+  /** Last-chance recovery when an authenticated socket exhausts reconnects. */
+  recoverWebSocket: () => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
   updateAccountBalance: (accountId: string, balance: string, currency?: string) => void;
   error: string | null;
@@ -141,7 +145,7 @@ export interface UseAuthReturn {
 export function useAuth(): UseAuthReturn {
   const { currentLang } = useAppTranslations();
   const [authState, setAuthState] = useState<AuthState>(() =>
-    typeof window !== 'undefined' && getAuthInfo() ? 'authenticated' : 'unauthenticated'
+    typeof window !== 'undefined' && getStoredAuthInfo() ? 'authenticated' : 'unauthenticated'
   );
   const [accounts, setAccounts] = useState<DerivAccount[]>(() => {
     if (typeof window === 'undefined') return [];
@@ -156,19 +160,67 @@ export function useAuth(): UseAuthReturn {
   const initRef = useRef(false);
   const activeAccountIdRef = useRef<string | null>(null);
   const tabHiddenAtRef = useRef<number | null>(null);
+  const refreshPromiseRef = useRef<Promise<AuthInfo> | null>(null);
+  const otpPromiseRef = useRef<Promise<string> | null>(null);
 
-  // Fetch OTP WebSocket URL for an account
+  // Turn a possibly-expired stored token into a usable one. The old bootstrap
+  // called `getAuthInfo()`, which hides expired records, so refresh_token was
+  // unreachable and every expiry became a logout.
+  const ensureValidAuth = useCallback(async (stored?: AuthInfo | null): Promise<AuthInfo | null> => {
+    const authInfo = stored ?? getStoredAuthInfo();
+    if (!authInfo) return null;
+
+    const expiresAt = authInfo.expires_at ? authInfo.expires_at * 1000 : 0;
+    if (!expiresAt || Date.now() < expiresAt - 60_000) return authInfo;
+    if (!authInfo.refresh_token) return authInfo;
+
+    if (!refreshPromiseRef.current) {
+      refreshPromiseRef.current = refreshAccessToken(
+        authInfo.refresh_token,
+        getAuthConfig().clientId
+      ).finally(() => {
+        refreshPromiseRef.current = null;
+      });
+    }
+    return refreshPromiseRef.current;
+  }, []);
+
+  // Fetch OTP WebSocket URL for an account, refreshing the access token first
+  // when needed. OTPs are single-use, so callers share one in-flight request.
+  const refreshWebSocketUrl = useCallback(async (): Promise<string> => {
+    if (otpPromiseRef.current) return otpPromiseRef.current;
+
+    otpPromiseRef.current = (async () => {
+      const authInfo = await ensureValidAuth();
+      if (!authInfo) throw new Error('Deriv session expired');
+      const accountId = activeAccountIdRef.current ?? getActiveLoginId();
+      if (!accountId) throw new Error('No active Deriv account');
+      const url = await getWebSocketOTP(accountId, authInfo, getAuthConfig().clientId);
+      setWsUrl(url);
+      return url;
+    })().finally(() => {
+      otpPromiseRef.current = null;
+    });
+
+    return otpPromiseRef.current;
+  }, [ensureValidAuth]);
+
   const fetchOTPUrl = useCallback(
     async (accountId: string, authInfo: AuthInfo): Promise<string> => {
-      return getWebSocketOTP(accountId, authInfo, getAuthConfig().clientId);
+      const validAuth = await ensureValidAuth(authInfo);
+      if (!validAuth) throw new Error('Deriv session expired');
+      return getWebSocketOTP(accountId, validAuth, getAuthConfig().clientId);
     },
-    []
+    [ensureValidAuth]
   );
 
   // Complete auth: fetch accounts → get OTP → set WS URL
   const completeAuth = useCallback(
     async (authInfo: AuthInfo, preferredAccountId?: string | null) => {
-      const fetchedAccounts = await fetchAccounts(authInfo, getAuthConfig().clientId);
+      const validAuth = await ensureValidAuth(authInfo);
+      if (!validAuth) throw new Error('Deriv session expired');
+
+      const fetchedAccounts = await fetchAccounts(validAuth, getAuthConfig().clientId);
       setAccounts(fetchedAccounts);
 
       if (fetchedAccounts.length > 0) {
@@ -179,13 +231,13 @@ export function useAuth(): UseAuthReturn {
         setAccountType(selectedAccount.account_type);
         setActiveAccountId(selectedAccount.account_id);
 
-        const otpUrl = await fetchOTPUrl(selectedAccount.account_id, authInfo);
+        const otpUrl = await fetchOTPUrl(selectedAccount.account_id, validAuth);
         setWsUrl(otpUrl);
       }
 
       setAuthState('authenticated');
     },
-    [fetchOTPUrl]
+    [ensureValidAuth, fetchOTPUrl]
   );
 
   // Fall back to the cached account snapshot when the fresh fetch fails (e.g.
@@ -206,11 +258,14 @@ export function useAuth(): UseAuthReturn {
       try {
         const otpUrl = await fetchOTPUrl(loginId, authInfo);
         setWsUrl(otpUrl);
-        setAuthState('authenticated');
-        return true;
-      } catch {
-        return false;
+      } catch (err) {
+        // A revoked refresh token clears storage; anything else is transient
+        // and the socket resolver will retry with a fresh OTP.
+        if (!getStoredAuthInfo()) return false;
+        setError(err instanceof Error ? err.message : 'Reconnecting to Deriv…');
       }
+      setAuthState('authenticated');
+      return true;
     },
     [fetchOTPUrl]
   );
@@ -238,40 +293,13 @@ export function useAuth(): UseAuthReturn {
         return;
       }
 
-      // Check for existing session
-      const storedAuth = getAuthInfo();
+      // Check for existing session. Use the raw record so an expired access
+      // token can still be refreshed with its refresh_token.
+      const storedAuth = getStoredAuthInfo();
       if (storedAuth) {
-        // Check if token is expired
-        if (storedAuth.expires_at && Date.now() / 1000 > storedAuth.expires_at) {
-          let refreshed: AuthInfo;
-          try {
-            refreshed = await refreshAccessToken(
-              storedAuth.refresh_token,
-              getAuthConfig().clientId
-            );
-          } catch {
-            // Refresh failed (token revoked/expired) — fall back to
-            // unauthenticated (public WS)
-            clearAllAuthData();
-            setAuthState('unauthenticated');
-            return;
-          }
-          try {
-            await completeAuth(refreshed, getActiveLoginId());
-          } catch {
-            // Same resilience as the valid-session path: a transient fetch
-            // failure after a successful refresh keeps the session alive on
-            // the cached snapshot instead of forcing a logout.
-            if (!(await restoreCachedSession(refreshed))) {
-              clearAllAuthData();
-              setAuthState('unauthenticated');
-            }
-          }
-          return;
-        }
-
-        // Always refresh the account snapshot. The cached account list is only
-        // an initial render fallback and may contain a stale balance.
+        // completeAuth → fetchOTPUrl → ensureValidAuth handles expiry. Always
+        // refresh the account snapshot too; the cached list may have a stale
+        // balance.
         try {
           await completeAuth(storedAuth, getActiveLoginId());
         } catch {
@@ -286,7 +314,7 @@ export function useAuth(): UseAuthReturn {
     };
 
     init();
-  }, [completeAuth, fetchOTPUrl, restoreCachedSession]);
+  }, [completeAuth, restoreCachedSession]);
 
   // Keep ref in sync so visibility handler always has the current account ID
   useEffect(() => {
@@ -308,23 +336,20 @@ export function useAuth(): UseAuthReturn {
       if (!hiddenAt || Date.now() - hiddenAt < 30_000) return;
       tabHiddenAtRef.current = null;
 
-      const accountId = activeAccountIdRef.current;
-      const authInfo = getAuthInfo();
-      if (!authInfo || !accountId) return;
+      if (!activeAccountIdRef.current) return;
 
       try {
-        const otpUrl = await fetchOTPUrl(accountId, authInfo);
-        setWsUrl(otpUrl);
+        await refreshWebSocketUrl();
       } catch {
-        clearAllAuthData();
-        setAuthState('unauthenticated');
-        setWsUrl(undefined);
+        // A single failed OTP fetch must not destroy an otherwise valid login.
+        // The socket reconnects with a fresh OTP on the next attempt.
+        setError('Could not refresh the Deriv socket. Reconnecting…');
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [authState, fetchOTPUrl]);
+  }, [authState, refreshWebSocketUrl]);
 
   // Phase 1: Initiate login — includes partner attribution params, resolving a
   // fresh per-user Scaleo token via the BFF proxy when needed (non-blocking).
@@ -348,11 +373,23 @@ export function useAuth(): UseAuthReturn {
     setError(null);
   }, []);
 
+  // Last-chance socket recovery: a fresh OTP (and, if needed, a fresh access
+  // token) is preferable to logging the trader out on a network blip.
+  const recoverWebSocket = useCallback(async () => {
+    try {
+      await refreshWebSocketUrl();
+      setError(null);
+    } catch (err) {
+      if (!getStoredAuthInfo()) logout();
+      else setError(err instanceof Error ? err.message : 'Could not reconnect to Deriv.');
+    }
+  }, [logout, refreshWebSocketUrl]);
+
   // Account switch: fetch new OTP first, then update accountId and wsUrl together
   // so reconnectKey and url change in the same render cycle with the correct OTP.
   const switchAccount = useCallback(
     async (accountId: string) => {
-      const authInfo = getAuthInfo();
+      const authInfo = getStoredAuthInfo();
       if (!authInfo) return;
 
       try {
@@ -408,6 +445,8 @@ export function useAuth(): UseAuthReturn {
     login,
     signUp,
     logout,
+    refreshWebSocketUrl,
+    recoverWebSocket,
     switchAccount,
     updateAccountBalance,
     error,

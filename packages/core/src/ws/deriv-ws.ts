@@ -78,11 +78,20 @@ export class DerivWS {
   private maxReconnectAttempts = 5;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   private pingInterval: ReturnType<typeof setInterval> | null = null;
+  private connectionPromise: Promise<void> | null = null;
   private url: string;
+  private urlResolver: (() => Promise<string | undefined>) | null = null;
   private isConnecting = false;
+  private exhaustedNotified = false;
 
-  constructor(url?: string) {
+  constructor(url?: string, urlResolver?: () => Promise<string | undefined>) {
     this.url = url ?? getPublicWsUrl();
+    this.urlResolver = urlResolver ?? null;
+  }
+
+  /** Supply a fresh-OTP resolver for authenticated reconnects. */
+  setUrlResolver(resolver: (() => Promise<string | undefined>) | null): void {
+    this.urlResolver = resolver;
   }
 
   /**
@@ -122,42 +131,54 @@ export class DerivWS {
     if (this.ws?.readyState === WebSocket.OPEN) {
       return Promise.resolve();
     }
-    if (this.isConnecting) {
-      return new Promise((resolve) => {
-        const check = setInterval(() => {
-          if (this.ws?.readyState === WebSocket.OPEN) {
-            clearInterval(check);
-            resolve();
-          }
-        }, 100);
-      });
+    // Share the in-flight attempt instead of polling: a failed OTP URL used to
+    // leave a polling interval alive forever because `onerror` never opened.
+    if (this.connectionPromise) {
+      return this.connectionPromise;
     }
 
     this.isConnecting = true;
 
-    return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(this.url);
-
-      this.ws.onopen = () => {
+    this.connectionPromise = new Promise<void>((resolve, reject) => {
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(this.url);
+      } catch (error) {
         this.isConnecting = false;
-        this.reconnectAttempts = 0;
-        this.startPing();
-        this.notifyConnectionState(true);
-        resolve();
+        this.connectionPromise = null;
+        reject(error instanceof Error ? error : new Error('Invalid WebSocket URL'));
+        return;
+      }
+      this.ws = socket;
+
+      let settled = false;
+      const settle = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        this.isConnecting = false;
+        this.connectionPromise = null;
+        if (error) reject(error);
+        else resolve();
       };
 
-      this.ws.onmessage = (event) => {
+      socket.onopen = () => {
+        this.reconnectAttempts = 0;
+        this.exhaustedNotified = false;
+        this.startPing();
+        this.notifyConnectionState(true);
+        settle();
+      };
+
+      socket.onmessage = (event) => {
         const data = JSON.parse(event.data);
         this.handleMessage(data);
       };
 
-      this.ws.onerror = () => {
-        this.isConnecting = false;
-        reject(new Error('WebSocket connection error'));
+      socket.onerror = () => {
+        settle(new Error('WebSocket connection error'));
       };
 
-      this.ws.onclose = () => {
-        this.isConnecting = false;
+      socket.onclose = () => {
         this.stopPing();
         this.subscriptionHandlers.clear();
         // Settle in-flight one-shot requests (buy/sell included). Otherwise
@@ -168,9 +189,12 @@ export class DerivWS {
         });
         this.pendingRequests.clear();
         this.notifyConnectionState(false);
+        settle(new Error('WebSocket connection closed'));
         this.attemptReconnect();
       };
     });
+
+    return this.connectionPromise;
   }
 
   /**
@@ -279,6 +303,24 @@ export class DerivWS {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  get isConnectingNow(): boolean {
+    return this.isConnecting;
+  }
+
+  /**
+   * Re-establish the socket immediately with a freshly resolved URL. Used when
+   * the auth layer replaces a consumed/expired OTP after exhaustion.
+   */
+  reconnectNow(): void {
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    this.reconnectAttempts = 0;
+    this.exhaustedNotified = false;
+    this.connect().catch(() => {});
+  }
+
   private handleMessage(data: Record<string, unknown>): void {
     // Notify global handlers
     for (const handler of this.globalHandlers) {
@@ -341,14 +383,29 @@ export class DerivWS {
 
   private attemptReconnect(): void {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      for (const handler of this.reconnectExhaustedHandlers) handler();
+      if (!this.exhaustedNotified) {
+        this.exhaustedNotified = true;
+        for (const handler of this.reconnectExhaustedHandlers) handler();
+      }
       return;
     }
 
     this.reconnectAttempts++;
     const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
 
-    this.reconnectTimeout = setTimeout(() => {
+    this.reconnectTimeout = setTimeout(async () => {
+      this.reconnectTimeout = null;
+      // Deriv OTP URLs are single-use. Retrying the consumed URL is what made
+      // the app go offline after one dropped connection.
+      if (this.urlResolver) {
+        try {
+          const freshUrl = await this.urlResolver();
+          if (freshUrl) this.url = freshUrl;
+        } catch {
+          // Keep the existing URL for this attempt; the auth layer can still
+          // provide a fresh one on the next retry.
+        }
+      }
       this.connect().catch(() => {});
     }, delay);
   }

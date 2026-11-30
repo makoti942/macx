@@ -30,7 +30,7 @@ export default function ReportsPage() {
   const contractTypeLabels = getAccumulatorContractLabels(localize);
   const { ws, isConnected, isExhausted, auth } = useDerivWSContext();
   const { authState, accounts, activeAccount, login, signUp, logout, switchAccount } = auth;
-  const trading = useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenticated: !!auth.wsUrl, onAuthWSFailed: logout });
+  const trading = useAccumulatorTrading({ ws, isConnected, isExhausted, isAuthenticated: !!auth.wsUrl, onAuthWSFailed: auth.wsUrl ? auth.recoverWebSocket : undefined });
 
   useEffect(() => {
     if (authState === 'unauthenticated' || authState === 'error') {

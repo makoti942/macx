@@ -47,7 +47,7 @@ export function LiveAccumulator({
     isConnected,
     isExhausted,
     isAuthenticated: !!auth.wsUrl,
-    onAuthWSFailed: logout,
+    onAuthWSFailed: auth.wsUrl ? auth.recoverWebSocket : undefined,
   });
 
   const { chartData } = useSmartChartChartData(trading.ws, trading.isConnected, trading.symbols);

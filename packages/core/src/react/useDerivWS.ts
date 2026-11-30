@@ -15,6 +15,11 @@ export interface UseDerivWSOptions {
    * an account switch (must reconnect) from an OTP refresh (keep alive).
    */
   accountId?: string;
+  /**
+   * Resolve a fresh authenticated URL before each reconnect attempt. Required
+   * for Deriv OTP URLs, which are single-use and expire quickly.
+   */
+  refreshUrl?: () => Promise<string | undefined>;
 }
 
 interface UseDerivWSReturn {
@@ -34,7 +39,7 @@ interface UseDerivWSReturn {
  * - OTP refresh (url changes, same accountId): updateUrl() only — live socket untouched
  */
 export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
-  const { url, accountId } = options ?? {};
+  const { url, accountId, refreshUrl } = options ?? {};
 
   const wsRef = useRef<DerivWS | null>(null);
   const listenersRef = useRef(new Set<() => void>());
@@ -57,7 +62,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   useEffect(() => {
     let disposed = false;
 
-    const instance = new DerivWS(url);
+    const instance = new DerivWS(url, refreshUrl);
     wsRef.current = instance;
     listenersRef.current.forEach((l) => l());
 
@@ -92,11 +97,21 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reconnectKey]);
 
-  // When the OTP URL changes for the same account (tab focus refresh), silently
-  // update the URL on the existing instance — no reconnect, no flash.
+  // Keep the resolver current without recreating the socket.
   useEffect(() => {
-    if (url && wsRef.current) {
-      wsRef.current.updateUrl(url);
+    wsRef.current?.setUrlResolver(refreshUrl ?? null);
+  }, [refreshUrl]);
+
+  // When the OTP URL changes for the same account, update the live instance.
+  // A healthy socket keeps running; a dead/exhausted one restarts immediately
+  // with the new OTP instead of waiting for the next backoff tick.
+  useEffect(() => {
+    const instance = wsRef.current;
+    if (!url || !instance) return;
+    instance.updateUrl(url);
+    setIsExhausted(false);
+    if (!instance.isConnected && !instance.isConnectingNow) {
+      instance.reconnectNow();
     }
   }, [url]);
 
