@@ -9,6 +9,21 @@ const ACCOUNT_TYPE_KEY = 'account_type';
 
 const TOKEN_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes
 
+/** Browser storage can be disabled or contain stale/corrupt values. Reads used during
+ * app bootstrap must not throw and prevent the rest of the app from mounting. */
+function readLocal(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function readSession(key: string): string | null {
+  try { return sessionStorage.getItem(key); } catch { return null; }
+}
+function removeLocal(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
+}
+function removeSession(key: string): void {
+  try { sessionStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
+}
+
 // --- CSRF Token ---
 
 export function storeCSRFToken(token: string): void {
@@ -17,19 +32,25 @@ export function storeCSRFToken(token: string): void {
 }
 
 export function getCSRFToken(): string | null {
-  const raw = sessionStorage.getItem(CSRF_TOKEN_KEY);
+  const raw = readSession(CSRF_TOKEN_KEY);
   if (!raw) return null;
 
-  const stored: StoredCSRFToken = JSON.parse(raw);
-  if (Date.now() - stored.createdAt > TOKEN_MAX_AGE_MS) {
+  try {
+    const stored = JSON.parse(raw) as StoredCSRFToken;
+    if (typeof stored.value !== 'string' || typeof stored.createdAt !== 'number') throw new Error('Invalid CSRF record');
+    if (Date.now() - stored.createdAt > TOKEN_MAX_AGE_MS) {
+      clearCSRFToken();
+      return null;
+    }
+    return stored.value;
+  } catch {
     clearCSRFToken();
     return null;
   }
-  return stored.value;
 }
 
 export function clearCSRFToken(): void {
-  sessionStorage.removeItem(CSRF_TOKEN_KEY);
+  removeSession(CSRF_TOKEN_KEY);
 }
 
 // --- PKCE Code Verifier ---
@@ -40,19 +61,25 @@ export function storeCodeVerifier(verifier: string): void {
 }
 
 export function getCodeVerifier(): string | null {
-  const raw = sessionStorage.getItem(CODE_VERIFIER_KEY);
+  const raw = readSession(CODE_VERIFIER_KEY);
   if (!raw) return null;
 
-  const stored: StoredCodeVerifier = JSON.parse(raw);
-  if (Date.now() - stored.createdAt > TOKEN_MAX_AGE_MS) {
+  try {
+    const stored = JSON.parse(raw) as StoredCodeVerifier;
+    if (typeof stored.value !== 'string' || typeof stored.createdAt !== 'number') throw new Error('Invalid PKCE record');
+    if (Date.now() - stored.createdAt > TOKEN_MAX_AGE_MS) {
+      clearCodeVerifier();
+      return null;
+    }
+    return stored.value;
+  } catch {
     clearCodeVerifier();
     return null;
   }
-  return stored.value;
 }
 
 export function clearCodeVerifier(): void {
-  sessionStorage.removeItem(CODE_VERIFIER_KEY);
+  removeSession(CODE_VERIFIER_KEY);
 }
 
 // --- Auth Info ---
@@ -69,12 +96,12 @@ export function storeAuthInfo(authInfo: AuthInfo): void {
  * reached and the user is logged out as soon as the access token expires.
  */
 export function getStoredAuthInfo(): AuthInfo | null {
-  const raw = localStorage.getItem(AUTH_INFO_KEY);
+  const raw = readLocal(AUTH_INFO_KEY);
   if (!raw) return null;
 
   try {
     const authInfo = JSON.parse(raw) as AuthInfo;
-    if (!authInfo?.access_token || !authInfo?.refresh_token) return null;
+    if (!authInfo?.access_token || !authInfo?.refresh_token) throw new Error('Invalid auth record');
     return authInfo;
   } catch {
     clearAuthInfo();
@@ -92,7 +119,7 @@ export function getAuthInfo(): AuthInfo | null {
 }
 
 export function clearAuthInfo(): void {
-  localStorage.removeItem(AUTH_INFO_KEY);
+  removeLocal(AUTH_INFO_KEY);
 }
 
 // --- Deriv Accounts ---
@@ -102,13 +129,24 @@ export function storeDerivAccounts(accounts: DerivAccount[]): void {
 }
 
 export function getDerivAccounts(): DerivAccount[] | null {
-  const raw = localStorage.getItem(DERIV_ACCOUNTS_KEY);
+  const raw = readLocal(DERIV_ACCOUNTS_KEY);
   if (!raw) return null;
-  return JSON.parse(raw);
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error('Invalid account list');
+    // Ignore malformed cached entries; the authenticated account fetch will
+    // refresh this cache. A bad cache must not force a logout on page refresh.
+    return parsed.filter((account): account is DerivAccount =>
+      !!account && typeof account === 'object' && typeof account.account_id === 'string'
+    );
+  } catch {
+    removeLocal(DERIV_ACCOUNTS_KEY);
+    return null;
+  }
 }
 
 export function clearDerivAccounts(): void {
-  localStorage.removeItem(DERIV_ACCOUNTS_KEY);
+  removeLocal(DERIV_ACCOUNTS_KEY);
 }
 
 // --- Active Login ID (localStorage) ---
@@ -118,7 +156,7 @@ export function setActiveLoginId(loginId: string): void {
 }
 
 export function getActiveLoginId(): string | null {
-  return localStorage.getItem(ACTIVE_LOGINID_KEY);
+  return readLocal(ACTIVE_LOGINID_KEY);
 }
 
 // --- Account Type (localStorage) ---
@@ -128,7 +166,7 @@ export function setAccountType(type: 'demo' | 'real'): void {
 }
 
 export function getAccountType(): string | null {
-  return localStorage.getItem(ACCOUNT_TYPE_KEY);
+  return readLocal(ACCOUNT_TYPE_KEY);
 }
 
 // --- Clear All Auth Data ---
@@ -138,6 +176,6 @@ export function clearAllAuthData(): void {
   clearCodeVerifier();
   clearAuthInfo();
   clearDerivAccounts();
-  localStorage.removeItem(ACTIVE_LOGINID_KEY);
-  localStorage.removeItem(ACCOUNT_TYPE_KEY);
+  removeLocal(ACTIVE_LOGINID_KEY);
+  removeLocal(ACCOUNT_TYPE_KEY);
 }
